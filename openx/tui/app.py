@@ -8,9 +8,17 @@
     │ detail (DetailView)          子代理详情（Ctrl+O），顶掉转录的位置
     │ plan-deck (DeckView)         计划 + 排队队列（输入框之上，空则隐藏）
     │ status line                  转帧 + Thinking…/Answering… + 耗时
-    │ PromptEditor                 输入行（Enter 提交 / Ctrl+J 换行 / ↑↓ 历史）
+    │ prompt-frame                 输入框（**行内同款 4 行**，见下）
+    │   prompt-row                 ├ 顶线 / ❯ 输入 / 底线（border 上下各一条）
+    │   prompt-status              └ `  auto  ·  1.2k in  ·  3.0k out`
     │ SlashMenu                    输入行下方的 `/` 候选浮层
     └ agents-deck (DeckView)       Agents + 插件面板（输入框之下，空则隐藏）
+
+排版纪律：**取自行内，逐列一致**。所有 chrome 一律 ``padding: 0``，缩进只
+来自两个界面共用的行格式（``ui/_deck.py`` 的 deck 行、``ui/_style.py`` 的
+字形家族、``ui/_helpers.py`` 的 ``done_line`` / ``status_text``）；条目之间的
+空行由 CSS margin 承担，而不是靠打印空行（行内那样做是因为 scrollback 里
+只有"打印"这一种排版手段）。
 
 三条缝在这里落地：
 
@@ -43,11 +51,11 @@ from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Static
 
 from ..ui._style import ACCENT
-from .blocks import StatusLine, ThinkingBlock
+from .blocks import StatusLine, ThinkingBlock, UserMessage
 from .deck import DeckSource, DeckView, DetailView
 from .history import PromptHistory
 from .modals import (
@@ -58,11 +66,33 @@ from .modals import (
     permission_body,
     plan_body,
 )
-from .prompt import PromptEditor
+from .prompt import PromptEditor, PromptStatus
 from .sink import SinkQueue, TuiSink
 from .slash import SlashMenu
 from .stream import Note, StreamStart, TuiStream, TurnAborted, TurnEnd
 from .view import IDLE_PLACEHOLDER, StreamView
+
+
+def _is_blank(renderable: Any) -> bool:
+    """``print()`` 出来的东西是否只是一行空隙（→ 全屏界面里直接丢掉）。
+
+    行内实现用"打印一个空行"来排版（``interactive.py`` 在横幅前打空行、
+    ``print_assistant`` 前后各打一行……），因为 scrollback 里排版只有"打印"
+    这一种手段。全屏界面有 CSS margin，节距是布局的事：那些空行照原样挂成
+    ``Static`` 就只是一堆白占高度的控制块，还会把"条目之间恒隔 1 空行"的
+    节奏搞成 1~3 行不等。
+
+    只丢**独立打印的空行**（``str`` / ``Text`` 且 plain 为空）。``Group`` /
+    ``Table`` / ``Markdown`` 等复合 renderable 一律保留——它们内部的空行是
+    内容的一部分（表格行距、Markdown 段落）。
+    """
+    if renderable is None:
+        return True
+    if isinstance(renderable, str):
+        return not renderable.strip()
+    if isinstance(renderable, Text):
+        return not renderable.plain.strip()
+    return False
 
 
 class RichEntry(Static):
@@ -108,20 +138,21 @@ class OpenXTui(App[None]):
     Screen {
         layout: vertical;
     }
-    /* 滚动条一律不显示（scrollbar-size-vertical: 0）：终端里那一列可拖动
-       的竖条太扎眼，也没有用处——回看历史靠滚轮（事件按指针位置派发，不需要
-       可见的滑块），键位里没有任何东西去拖它。副作用是好的：Textual 会给可
-       见的滚动条留一列槽位，隐藏后这列归正文（80 列终端里 77 → 78 可用）。 */
+    /* 左沿一律列 0：缩进只由两个界面共用的行格式自带（deck 头行 1 空格、
+       条目 2 空格、结果槽线 ``⎿`` 缩进）。任何一处 chrome 自己加 padding
+       都会让"转录 / deck / 转帧 / 输入行"四条左沿彼此错开一列——那正是
+       行内界面上最容易被一眼看出的不齐。
+       #585858 = 256 色 240 号，即行内框线的 _style.CHROME（grey35）。 */
     #transcript {
         height: 1fr;
-        padding: 0 1;
+        padding: 0;
         scrollbar-size-vertical: 0;
     }
     /* 子代理详情（Ctrl+O）顶掉转录的位置。两个都是 1fr，但同一时刻只有一个
        在 display 里，所以不存在"抢高度"——空则整块不占（含 padding）。 */
     #detail {
         height: 1fr;
-        padding: 0 1;
+        padding: 0;
         scrollbar-size-vertical: 0;
         display: none;
     }
@@ -131,9 +162,11 @@ class OpenXTui(App[None]):
     #detail-head {
         height: 1;
     }
+    /* 转帧行：文本自带 2 空格缩进（与行内 ``  ✻ Answering…`` 逐列一致），
+       空闲时 StatusLine 自己 ``display = False``——空白行不占视口。 */
     #spinner {
         height: 1;
-        padding: 0 1;
+        padding: 0;
     }
     /* 状态层（deck）两个槽位：计划/队列在输入行**之上**、Agents 与插件面板
        在其**之下**（与行内同序）。各自与相邻区域隔 1 空行——行内靠
@@ -142,41 +175,78 @@ class OpenXTui(App[None]):
        高度由 DeckView.set_rows 显式写成 len(rows)（行恒 no_wrap，
        一行 ≡ 一行），CSS 不写 height。 */
     #plan-deck {
-        padding: 0 1;
+        padding: 0;
         margin-bottom: 1;
     }
     #agents-deck {
-        padding: 0 1;
+        padding: 0;
         margin-top: 1;
     }
-    /* 输入行 = 行内同款的"两条横线包着"（``print_user_prompt`` 的框）：
-       顶、底各一条细线，**左右无边框**——不是 Textual 默认的长方形盒。
-       #585858 = 256 色 240 号，即行内框线的 ``_style.CHROME``（grey35，
-       Textual 的 CSS 不认 Rich 颜色名，故写十六进制）。
-       ``#prompt`` 是 ``PromptEditor``（TextArea）：TextArea 自带长方形边框
-       与 ``$surface`` 底色，这里逐项改写；高度由控件自己算（1–8 行 + 框线，
-       见 ``tui/prompt.py::_sync_height``），故此处不写死 height。 */
-    #prompt, #prompt:focus {
-        height: 3;
+    /* ── 输入框：行内那套 4 行框 ─────────────────────────────────────
+        顶线 / ``❯`` 输入 / 底线 / 状态行。两条线是 #prompt-row 的上下
+       border（**左右无边框**——不是 Textual 默认的长方形盒），``❯`` 是
+       一列宽的 gutter（TextArea 没有 prompt 位，所以只能并排拼），状态行
+       是 #prompt-status。高度全部由内容算：编辑器自己写 styles.height
+       （1–8 行，见 tui/prompt.py::_sync_height），容器 auto。 */
+    #prompt-frame {
+        height: auto;
+        padding: 0;
+    }
+    #prompt-row {
+        height: auto;
         border: none;
-        border-top: tall #585858;
-        border-bottom: tall #585858;
+        border-top: solid #585858;
+        border-bottom: solid #585858;
+        padding: 0;
+    }
+    #prompt-glyph {
+        width: 2;
+        height: 1;
+        padding: 0;
+    }
+    #prompt, #prompt:focus {
+        width: 1fr;
+        height: 1;
+        border: none;
         background: transparent;
-        padding: 0 1;
+        padding: 0;
     }
     #prompt .text-area--placeholder {
         color: $text-muted;
     }
-    .thinking-block > .block-body {
-        color: grey;
-        padding: 0 1;
+    #prompt-status {
+        height: 1;
+        padding: 0;
     }
-    .tool-block > .block-body {
-        color: grey;
+    /* ── 转录里的条目 ───────────────────────────────────────────────
+       段间恒隔 1 空行（行内 _body_chunks 在每个 chunk 头部拼一个空
+       Text，同一个意思）。正文与工具块共用 dim 灰：层次靠字重与缩进，
+       不靠色相数量（_style.py 的纪律）。
+
+       **必须剥掉 Collapsible 的默认皮肤**：它自带 `border-top: hkey`
+       （画出来就是块上方那道 `▔▔▔` 横线）、`background: $surface`
+       （每一块都铺一条深灰底带）和 `padding: 0 1`（下沿再白留一行）。
+       行内的块是**没有底、没有线**的纯文本，同一屏上十来块叠起来时，
+       那三道装饰就是"花"的主要来源。 */
+    Collapsible {
+        border: none;
+        background: transparent;
+        padding: 0;
+    }
+    Collapsible > CollapsibleTitle {
+        background: transparent;
+    }
+    Collapsible Contents {
         padding: 0 1;
     }
     .entry {
-        padding: 0 0;
+        margin: 0 0 1 0;
+    }
+    .thinking-block, .tool-block {
+        margin: 0 0 1 0;
+    }
+    .thinking-block .block-body, .tool-block .block-body {
+        color: grey;
     }
     /* 弹窗：行内的开放式格式（与 ``_raw_select`` 菜单同构）——无遮罩
        （screen 背景透明，转录在弹窗后面照常可见）、通栏左对齐、无卡片
@@ -233,8 +303,8 @@ class OpenXTui(App[None]):
         padding: 0 1;
         height: 3;
         border: none;
-        border-top: tall #585858;
-        border-bottom: tall #585858;
+        border-top: solid #585858;
+        border-bottom: solid #585858;
     }
     """
 
@@ -340,11 +410,16 @@ class OpenXTui(App[None]):
         # 输入框之上的状态层：计划 + 队列
         yield DeckView(id="plan-deck")
         yield StatusLine(id="spinner")
-        yield PromptEditor(
-            placeholder=IDLE_PLACEHOLDER,
-            id="prompt",
-            prompt_history=self._history,
-        )
+        # 输入框 = 行内同款 4 行框：顶线 / ❯ 输入 / 底线 / 状态行
+        with Vertical(id="prompt-frame"):
+            with Horizontal(id="prompt-row"):
+                yield Static(Text("❯", style=ACCENT), id="prompt-glyph")
+                yield PromptEditor(
+                    placeholder=IDLE_PLACEHOLDER,
+                    id="prompt",
+                    prompt_history=self._history,
+                )
+            yield PromptStatus(id="prompt-status")
         yield SlashMenu()
         # 输入框之下的状态层：Agents + 插件面板
         yield DeckView(id="agents-deck")
@@ -355,6 +430,9 @@ class OpenXTui(App[None]):
         self.set_interval(self.SPINNER_INTERVAL, self._tick_spinner)
         self.set_interval(self.DECK_INTERVAL, self._tick_decks)
         self.query_one("#prompt", PromptEditor).focus()
+        # 首帧就把第 4 行画出来（否则要等 200ms 的 deck 拍子，屏幕上先是
+        # 一行空白）——内容与行内框同源，即便还没接 console 也有 ``auto``。
+        self.refresh_prompt_status()
         if self._demo:
             self.run_worker(self._demo_script(), name="demo", exit_on_error=False)
 
@@ -399,6 +477,19 @@ class OpenXTui(App[None]):
         self._transcript.mount(widget)
         self._scroll_to_end()
 
+    def print_sent_message(self, text: str) -> None:
+        """用户回合横幅（``Console.print_sent_message`` 的 TUI 后端）。
+
+        行内那条路用 Rich ``Table`` 铺色块，宽度取自 ``Console._terminal_width``
+        （真终端列数）；全屏下它不跟随 app 宽度，色块会铺错再被裁。这里换成
+        一个 ``UserMessage`` 控件，宽度由布局给，配色与字形仍来自
+        ``ui/_style.py`` 的同一批常量。
+        """
+        if self._tui_closed:
+            return
+        self._transcript.mount(UserMessage(text))
+        self._scroll_to_end()
+
     @property
     def _transcript(self) -> VerticalScroll:
         return self.query_one("#transcript", VerticalScroll)
@@ -422,7 +513,7 @@ class OpenXTui(App[None]):
             elif isinstance(event, (TurnEnd, TurnAborted)):
                 self._stream_active = False
             self._view.apply(event)
-        items = self.sink_queue.drain()
+        items = [item for item in self.sink_queue.drain() if not _is_blank(item)]
         if items:
             for renderable in items:
                 self._transcript.mount(RichEntry(renderable))
@@ -483,6 +574,36 @@ class OpenXTui(App[None]):
         """输入框占位文案（流式期提示"回车 = 排队"；空内容时才显示）。"""
         with contextlib.suppress(Exception):
             self.query_one("#prompt", PromptEditor).placeholder = text
+
+    # ── 输入框状态行（mode · N in · N out）──────────────────────────
+
+    @property
+    def syntax_theme(self) -> str:
+        """代码高亮主题（取 ``config.syntax_theme``，与行内/Web 同源）。
+
+        ``_openx_console`` 在测试与离线演示里可能是 None（或是个只带
+        ``_input_queue`` 的桩），此时退回 ``markdown_answer`` 的默认值——
+        配色是装饰，不该让渲染路径依赖配置对象的存在。
+        """
+        config = getattr(self._openx_console, "config", None)
+        return str(getattr(config, "syntax_theme", None) or "monokai")
+
+    def refresh_prompt_status(self) -> None:
+        """按 ``Console`` 的当前状态重写输入框第 4 行。
+
+        数据源就是行内框第 4 行的同一对计数（``_input_tokens_view`` /
+        ``_output_tokens_view``，由 ``print_user_prompt`` 回填）+ 当前模式；
+        全屏这边没有自己的账本，所以两个界面永远显示同一组数字。
+        """
+        if self._tui_closed:
+            return
+        console = self._openx_console
+        mode = str(getattr(console, "mode", "") or "auto")
+        tokens_in = int(getattr(console, "_input_tokens_view", 0) or 0)
+        tokens_out = int(getattr(console, "_output_tokens_view", 0) or 0)
+        with contextlib.suppress(Exception):
+            self.query_one("#prompt-status", PromptStatus).set_status(
+                mode, tokens_in, tokens_out)
 
     # ── 状态行 ──────────────────────────────────────────────────
 
@@ -553,6 +674,9 @@ class OpenXTui(App[None]):
             changed = self.query_one(
                 "#agents-deck", DeckView).set_rows(bottom) or changed
             changed = self._sync_detail() or changed
+            # 输入框第 4 行（mode · N in · N out）跟同一拍走：模式可被
+            # ``/plan`` 之类就地改掉，token 数每回合都在长，5Hz 足够。
+            self.refresh_prompt_status()
         except Exception:
             return   # 控件树拆除后的迟到一拍：状态层不值得把退出路径炸掉
         if changed:
@@ -645,7 +769,7 @@ class OpenXTui(App[None]):
         ]
         if args_summary and can_remember:
             options.insert(1, ("Yes, and don't ask again for this", (True, True)))
-        body = permission_body(reason, details, diff, theme="monokai")
+        body = permission_body(reason, details, diff, theme=self.syntax_theme)
         return await self._modal(
             ChoiceScreen(
                 f"Allow {tool_name}?",
@@ -925,10 +1049,10 @@ class OpenXTui(App[None]):
             panels=_DemoPanels(),
             tool_lookup=_demo_tool_lookup,
         )
-        exit_phrase = Text(
-            "❯ 解释一下这个仓库的流式渲染是怎么做的", style=f"bold {ACCENT}"
-        )
-        self.write(exit_phrase)
+        exit_phrase = "解释一下这个仓库的流式渲染是怎么做的"
+        # 用户回合：走与生产路径同一个入口（``Console.print_sent_message``
+        # 的 TUI 后端），演示因此能自检横幅的宽度与配色。
+        self.print_sent_message(exit_phrase)
 
         stream.start()
         for chunk in (
@@ -1001,10 +1125,21 @@ class OpenXTui(App[None]):
         self.action_fleet_select(0)
 
     def _console_stub(self) -> Any:
-        """演示用的最小 console 存根（``TuiStream`` 只用到 ``_input_queue``）。"""
+        """演示用的最小 console 存根。
+
+        ``TuiStream`` 只用到 ``_input_queue``；``mode`` / 两个 token 视图是
+        输入框第 4 行的数据面（``refresh_prompt_status`` 读它们）——给上假值
+        是为了让演示里那一行与真实会话长得一样（``auto · 1.2k in · 3.4k out``），
+        而不是四行框配一行空白。
+        """
         from types import SimpleNamespace
 
-        return SimpleNamespace(_input_queue=[])
+        return SimpleNamespace(
+            _input_queue=[],
+            mode="auto",
+            _input_tokens_view=1234,
+            _output_tokens_view=3456,
+        )
 
 
 class _DemoFleet:

@@ -45,9 +45,8 @@ from shutil import get_terminal_size
 from rich.console import Group
 from rich.text import Text as RichText
 
-from .._helpers import fmt_duration, fmt_tokens
+from .._helpers import fmt_duration, fmt_tokens, status_text
 from .._style import (
-    ACCENT,
     ACCENT_BOLD,
     CHROME,
     DIM,
@@ -94,30 +93,11 @@ class PromptMixin:
         return capture.get()
 
     def _status_text(self, input_tokens: int, output_tokens: int) -> RichText:
-        # 换算与 editor.status_toolbar（ptk bottom_toolbar 路径）共用
-        # fmt_tokens——两侧必须逐字一致，否则流式帧→提示框切换时状态行
-        # 数字跳变。
-        i_tok = fmt_tokens(input_tokens)
-        o_tok = fmt_tokens(output_tokens)
-        # 模式名是唯一着色点（强调色），其余 dim 退居背景；未知模式
-        # 黄色提示异常。单行 no_wrap/ellipsis 不变量（框恒四行，SDD §6）。
-        mode_style = ACCENT if self._mode in ("auto", "plan", "manual") \
-            else "yellow"
-        text = RichText.from_markup(
-            f"  [{mode_style}]{self._mode}[/{mode_style}]"
-            f"  [{DIM}]·[/{DIM}]"
-            f"  [{DIM}]{i_tok} in[/{DIM}]"
-            f"  [{DIM}]·[/{DIM}]"
-            f"  [{DIM}]{o_tok} out[/{DIM}]"
-        )
-        # Keep the status on a single line (truncated with an ellipsis
-        # when the terminal is too narrow) so the frame stays exactly
-        # four rows.  Inside a Rich Group this Text-level no_wrap is
-        # honoured (no console.capture() — that would race with the Live
-        # display thread and leak the streamed response into the status).
-        text.no_wrap = True
-        text.overflow = "ellipsis"
-        return text
+        # 整行渲染委托 ``_helpers.status_text``：全屏 TUI 的输入框状态行
+        # （``tui/prompt.py::PromptStatus``）用的是**同一个函数**，两个界面
+        # 的 "mode · N in · N out" 因此不可能长歪。单行 no_wrap/ellipsis
+        # 不变量（框恒四行，SDD §6）在函数内部钉着。
+        return status_text(self._mode, input_tokens, output_tokens)
 
     def _print_status_line(
         self, input_tokens: int = 0, output_tokens: int = 0
@@ -459,6 +439,14 @@ class PromptMixin:
         """
         tui = getattr(self, "_tui", None)
         if tui is not None:
+            # 状态行的数字先回填：TUI 的输入框第 4 行（``#prompt-status``）
+            # 与行内框的第 4 行读的是同一对计数（``_input_tokens_view`` /
+            # ``_output_tokens_view``）——不回填的话全屏那边永远是 0 in 0 out。
+            self._input_tokens_view = input_tokens
+            self._output_tokens_view = output_tokens
+            refresh = getattr(tui, "refresh_prompt_status", None)
+            if callable(refresh):
+                refresh()
             return await tui.ask()
         self._refresh_terminal_size()
         out = sys.stdout
@@ -544,8 +532,19 @@ class PromptMixin:
         ``RichText.append`` 字面追加（绝不用 ``from_markup`` 拼用户输入）
         ——输入可含 ``[x]`` 一类方括号，markup 解析会误当样式标签轻则
         渲染错乱、重则 MarkupError。
+
+        全屏 TUI（``--tui``）：转交 ``app.print_sent_message`` 挂一个
+        ``UserMessage`` 控件。**必须分叉**——这条路径的宽度取自
+        ``self._terminal_width``（真终端列数，只在行内 ``_refresh_terminal_size``
+        里刷新），全屏界面下它与 app 的实际宽度无关：色块会按旧宽铺出来、
+        被 Static 裁掉或折行，正是"用户消息块看着坏掉"的那种坏。
         """
         from rich.table import Table
+
+        tui = getattr(self, "_tui", None)
+        if tui is not None:
+            tui.print_sent_message(text)
+            return
 
         tw = self._terminal_width
         table = Table(show_header=False, box=None, padding=(0, 1), width=tw)

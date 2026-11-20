@@ -29,28 +29,73 @@
    ↑/↓ 交给光标），② 冒泡到 App 后的 ``_check_bindings``。``prevent_default``
    只断 ①，``stop()`` 会把 ② 也断掉（按键永远到不了绑定 action）。菜单关时
    让 ``slash_*`` 绑定整体失效，``Tab``/``Esc`` 才会照旧走焦点链与打断。
-2. **高度自己算**（``styles.height = 行数 + 2``，两条框线各占一行）：不赌
-   框架的 auto-height 语义。行数取 ``wrapped_document.height``——那是按当前
-   宽度软折行之后的真实行数，长单行与多行一视同仁。
+2. **高度自己算**（``styles.height = 折行行数``）：不赌框架的 auto-height
+   语义。行数取 ``wrapped_document.height``——那是按当前宽度软折行之后的
+   真实行数，长单行与多行一视同仁。两条框线与状态行**不在编辑器上**：
+   行内那套 4 行框（顶线 / ``❯`` 输入 / 底线 / ``auto · N in · N out``）
+   由 ``#prompt-row`` 的上下 border 与 :class:`PromptStatus` 组成，编辑器
+   只占中间那一格——这也正是 ``❯`` 有地方放的原因（TextArea 没有 prompt 位）。
 """
 
 from __future__ import annotations
 
 from typing import Any, ClassVar, Optional
 
+from rich.text import Text
 from textual import events
 from textual.binding import Binding
 from textual.message import Message
-from textual.widgets import TextArea
+from textual.widgets import Static, TextArea
 
+from ..ui._helpers import status_text
 from .history import PromptHistory
 from .slash import SlashMenu
 
 #: 输入框最多长到几行（超出后内部滚动；再高就把转录挤没了）
 MAX_ROWS = 8
 
-#: 上下两条框线占的行数（``height = 内容行 + _FRAME_ROWS``）
-_FRAME_ROWS = 2
+
+class PromptStatus(Static):
+    """输入框的第 4 行：``  auto  ·  1.2k in  ·  3.0k out``。
+
+    行内那套 4 行框是**顶线 / ``❯`` 输入 / 底线 / 状态行**；全屏界面照抄这个
+    结构，本控件就是最后一格。行文本来自 ``ui/_helpers.status_text``——与
+    行内 ``PromptMixin._status_text`` 是同一个函数，两个界面的数字与配色
+    因此不可能长歪。
+
+    写屏纪律同 ``DeckView``：按签名去重（内容没变就不 ``update()``）。这里
+    由 app 的 5Hz tick 驱动，一帧不清洗就会每 200ms 触发一次无意义重排。
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(Text(""), **kwargs)
+        self._signature: tuple[str, str] = ("", "")
+        self._mode = ""
+        self._in = 0
+        self._out = 0
+
+    # ── 读（测试/诊断）────────────────────────────────────────────
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def status_values(self) -> tuple[int, int]:
+        """``(input_tokens, output_tokens)``（当前写到屏上的那一份）。"""
+        return self._in, self._out
+
+    # ── 写（唯一消费者是 app 的定时器）──────────────────────────────
+    def set_status(self, mode: str, input_tokens: int, output_tokens: int) -> bool:
+        """写入状态行。返回**是否发生了变化**。"""
+        mode = str(mode or "").strip() or "auto"
+        signature = (mode, f"{int(input_tokens)}/{int(output_tokens)}")
+        self._mode = mode
+        self._in = int(input_tokens)
+        self._out = int(output_tokens)
+        if signature == self._signature:
+            return False
+        self._signature = signature
+        self.update(status_text(mode, self._in, self._out))
+        return True
 
 
 class PromptEditor(TextArea):
@@ -117,16 +162,33 @@ class PromptEditor(TextArea):
         self._refresh_slash_menu()
 
     def _sync_height(self) -> None:
-        """按软折行行数调整高度（1..``MAX_ROWS`` 行 + 上下框线）。"""
+        """按软折行行数调整高度（1..``MAX_ROWS`` 行 + 本控件自己的框线）。
+
+        **主输入行的框线不在本控件上**：行内那套 4 行框是「顶线 / ``❯`` 输入 /
+        底线 / 状态行」，两条线在最外层容器 ``#prompt-row`` 的上下 border 上，
+        状态行是 ``#prompt-status``——编辑器只占中间那一格（``❯`` 因此才有位置：
+        TextArea 没有 prompt 位）。而弹窗里的 ``#modal-input``（``TextScreen``）
+        把两条线画在**自己身上**。
+
+        所以框线行数不写死，直接问自己的样式：``styles.height`` 在 Textual 里
+        是**含 border** 的外框高，谁身上有框线谁就得把它加进去。写死一个常量
+        会在"主线搬到父容器"之后让弹窗里的输入框塌成 0 行高。
+        """
         try:
             rows = self.wrapped_document.height
+            frame = self._border_rows()
         except Exception:  # pragma: no cover - 布局未就绪（首帧前）
             return
-        height = max(1, min(MAX_ROWS, rows)) + _FRAME_ROWS
+        height = max(1, min(MAX_ROWS, rows)) + frame
         if height == self._height:
             return  # 值没变就别写 styles：那会触发一次无意义的布局
         self._height = height
         self.styles.height = height
+
+    def _border_rows(self) -> int:
+        """本控件自身占用的框线行数（0 / 1 / 2）。按样式现问，不猜。"""
+        border_top, border_bottom = self.styles.border_top, self.styles.border_bottom
+        return int(bool(border_top[0])) + int(bool(border_bottom[0]))
 
     # ── 斜杠菜单 ────────────────────────────────────────────────
 
@@ -246,4 +308,4 @@ class PromptEditor(TextArea):
         return True
 
 
-__all__ = ["MAX_ROWS", "PromptEditor"]
+__all__ = ["MAX_ROWS", "PromptEditor", "PromptStatus"]

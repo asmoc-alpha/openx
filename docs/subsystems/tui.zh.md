@@ -27,7 +27,7 @@ python -m openx.tui            # 离线演示：不起模型、不联网
 
 ```
 ┌ 转录 ─────────────────────────────── VerticalScroll ──┐
-│  ❯ 讲讲流式渲染这一层是怎么做的                          │
+│  ❯ 讲讲流式渲染这一层是怎么做的    ← UserMessage 横幅   │
 │  ▸ ● Thought for 3.4s            ← 默认折叠            │
 │  ▾ ● read_file (services/…)      ← 点击展开            │
 │      1 2200 行 / 水印                                  │
@@ -42,10 +42,13 @@ python -m openx.tui            # 离线演示：不起模型、不联网
 ├───────────────────────────────────────────────────────┤
 │  ✻ Thinking…  (3.4s)  ·  esc to interrupt             │  状态行
 ├───────────────────────────────────────────────────────┤
-│  Ask OpenX…  （输入 / 弹出斜杠命令菜单）              │  PromptEditor + SlashMenu
+│───────────────────────────────────────────────────────│  ← #prompt-row 顶线
+│  ❯ Ask OpenX…  （输入 / 弹出斜杠命令菜单）            │     #prompt-glyph + PromptEditor
+│───────────────────────────────────────────────────────│  ← #prompt-row 底线
+│    auto  ·  1.2k in  ·  3.0k out                      │  ← #prompt-status
 ├───────────────────────────────────────────────────────┤
-│   Agents (2)                            ← #agents-deck│  Agents + 插件面板
-│  ❯1 explore streaming · 3 tools · 4s · ^O switch      │
+│   Agents (2) · ^O switch                ← #agents-deck│  Agents + 插件面板
+│  ❯1 explore streaming · 3 tools · 4s                  │
 │        ⎿  read_file(services/streaming.py)            │
 │   2 ✓ review docs · 5 tools · 9s                      │
 │   0 main · main answer                                │
@@ -69,6 +72,33 @@ python -m openx.tui            # 离线演示：不起模型、不联网
 
 状态行、输入行与两块 deck 都留在原位——看着**这个**子代理时，插一句跟进仍
 然只差一次回车。
+
+### 版面就是行内那一套
+
+全屏界面不发明自己的字体排印——它只是**摆放**行内界面打印的东西。三样东西
+是"构造上共用"的，两个界面因此不可能长歪：
+
+| 共用来源 | 它拥有什么 | 消费方 |
+|---|---|---|
+| `ui/_deck.py` | 每一行 Plan / Queue / Agents / 插件面板 | 行内的 `Live` 帧、`tui/deck.py::DeckView` |
+| `ui/_helpers.status_text` | 输入框的状态行（`auto · 1.2k in · 3.0k out`） | 行内 `PromptMixin._status_text`、`tui/prompt.py::PromptStatus` |
+| `ui/_style.py` | 字形、颜色、`spin_glyph()`（同一个绝对时钟） | 所有界面，包括 `openx serve` |
+
+**不**共用的是手段——两个界面的工具不同：
+
+- **节距**：行内打印空行（scrollback 里"打印"是唯一的排版手段）；这里用
+  block 类的 CSS `margin`，所以无论之前打印了什么，间隔恰是一行；空
+  `print()` 也不会变成控件（`tui/app.py::_is_blank` 丢弃独立空行、保留复合
+  renderable）。
+- **横幅**：行内构造一张宽度取自 `Console._terminal_width` 的 Rich `Table`；
+  这里是宽度归布局的 `UserMessage` 控件（那个宽度是真终端的列数，与 app 宽度
+  无关——色块会按错宽铺开再被裁）。颜色仍来自 `_style.py`，只是承载物不同。
+- **块皮肤**：`Collapsible` 自带 `hkey` 上边框、`$surface` 底色与 padding；
+  行内的块是裸文本，所以三者在 `app.py` 里全部剥掉——否则每块都画一道
+  `▔▔▔` 横线加一条深灰底带。
+- **chrome 的 padding**：所有 chrome 一律 `padding: 0`，缩进来自共用的行格式
+  （deck 头行 1 空格、条目 2 空格、`⎿` 结果槽），转录 / deck / 状态行 / 输入框
+  因此都从列 0 起。
 
 ## 三条缝
 
@@ -113,6 +143,18 @@ python -m openx.tui            # 离线演示：不起模型、不联网
 
 `feed()` 追加 token，`freeze(elapsed)` 把标题改成 `● Thought for Ns`。与行内
 实现不同，冻结后的块**仍然可折叠**——widget 还在，重渲即可。
+
+`UserMessage` 是第四块：用户回合的通栏石板块（`#2B2F36` 底、暖白字、bold cyan
+`❯`）。它存在的原因很具体：`Console.print_sent_message` 的行内路径构造一张
+宽度取自 `Console._terminal_width` 的 Rich `Table`——那是真终端的列数，在全屏
+app 下与界面宽度毫无关系。所以横幅的宽度归布局，颜色仍来自 `ui/_style.py`
+（它的 `DEFAULT_CSS` 插值 `USER_BANNER_BG`，颜色因此只有一处来源）。正文一律
+字面 `append`，绝不走 `from_markup`：用户输入可能含 `[x]`，markup 会把它当样式
+标签。
+
+代码块按 `config.syntax_theme` 高亮（`app.syntax_theme`，传给
+`markdown_answer` 与权限弹窗的 diff 预览）——与行内转录、`openx serve` 同一个
+主题，代码块不会因为换了个界面就换一套配色。
 
 ## 流式
 
@@ -167,11 +209,25 @@ Textual 的 `Input`。理由只有一条，但很硬：`Input` 的文档模型�
 "回车提交、`Alt+Enter` 换行"在两侧是同一个契约；TUI 多的只是 `Ctrl+J`
 （不需要终端支持修饰键）。
 
-**框随内容长高。** `_sync_height` 设 `styles.height = 行数 + 2`（上下两条框线
-各占一行），行数取 `wrapped_document.height`——**软折行之后**的行数，长单行与
-多行粘贴一视同仁。上限 `MAX_ROWS = 8`，超出后内部滚动；没有这个上限，一次粘贴
-就能把转录顶出屏幕。高度在这里自己算，不赌框架的 auto-height 语义——对一个还带
-边框的控件，那是不值得下的注。
+**框就是行内那四行。** 顶线 / `❯ 输入` / 底线 / `auto · 1.2k in · 3.0k out`
+——与行内界面同一副框，只是拆成三个控件，因为 `TextArea` 没有提示符位：
+
+- `#prompt-row`（一个 `Horizontal`）用自身的上/下 `border` 画两条线（**左右无
+  边框**——它不是盒子），`#prompt-glyph`（两列 gutter：`❯` 加一个空格）并排在
+  编辑器左侧；
+- `#prompt-status` 是第四行，由 `ui/_helpers.status_text` 渲染——与行内
+  `PromptMixin._status_text` 是**同一个函数**，喂进去的也是同一对计数
+  （`Console._input_tokens_view` / `_output_tokens_view`）与当前 `Console.mode`。
+  `print_user_prompt` 在把控制权交给 `app.ask()` 之前回填这对计数，否则全屏
+  这边永远显示 `0 in 0 out`。
+
+`_sync_height` 设 `styles.height = 行数 + <自身框线行数>`，行数取
+`wrapped_document.height`——**软折行之后**的行数，长单行与多行粘贴一视同仁。
+框线行数按控件自己的样式现问，不写死：主输入行把两条线画在父容器上（此处 0
+行），弹窗的 `#modal-input` 画在自己身上（此处 2 行）——写死常量会让其中之一
+塌掉。上限 `MAX_ROWS = 8`，超出后内部滚动；没有这个上限，一次粘贴就能把转录
+顶出屏幕。高度在这里自己算，不赌框架的 auto-height 语义——对一个还带边框的
+控件，那是不值得下的注。
 
 **历史就是行内 REPL 那个文件。** `tui/history.py` 按 prompt_toolkit
 `FileHistory` 的格式读写 `~/.openx/history`——每条前面一行 `# <时间戳>` 头，
@@ -465,15 +521,26 @@ app）钉住行语义：计划三态与 `activeForm`、全完成折叠成一行�
 （`budget`）、尾部未成行的 `pending` 片段、`(no output yet)`、坏 markup 回落
 纯文本。控件那半钉住 `DeckView`（空则隐藏且不占行、高度等于行数、不折行、点击
 不夺输入行焦点）、compose 顺序（`transcript` → `detail` → `plan-deck` → 状态行
-→ 输入行 → `agents-deck`）、回合生命周期（`TuiStream.start()` 后四块都在、
+→ `prompt-frame` → `agents-deck`，以及框内自身的
+`prompt-row` / `prompt-glyph` / `prompt` / `prompt-status` 从属关系）、回合
+生命周期（`TuiStream.start()` 后四块都在、
 `TurnEnd` 让 Agents 退场而计划与插件面板留存、`todos[:] = …` 下一拍可见、舰队
 每轮归零）以及 12 行小终端上两个 deck 都在预算内、转录仍留三行。
 `TestFleetNavigation` 用真实按键驱动详情视图：`Ctrl+O` 循环并隐藏转录、
 `Alt+N` 直选与钳位、Agents 行的 `❯` 标记跟随目标、新回合归零、舰队清空后钳回
 主回答、正文未变时不重写、点详情不夺输入行焦点。
 
+`tests/tui/test_layout.py` 钉住"版面共用"这份契约：console 的
+`print_sent_message` 产出 `UserMessage` 控件（通栏 app 宽、方括号字面显示、颜色
+从 `_style.py` 插值）而不是 sink 里的一张 `Table`；`#prompt-status` 渲染的正是
+`ui/_helpers.status_text(...)`，并跟随 `Console.mode` 与那两个 token 计数；
+`set_status` 在内容未变时回报"未变"，5Hz 节拍因此不会重排一行同样的字；空白
+sink 条目被丢弃而复合 renderable 保留；每个条目的节距来自 CSS 而不是打印的空行；
+状态行的字形取自 `spin_glyph`，空闲时一行都不占；`markdown_answer` 带上配置的
+高亮主题、取不到时回落 `monokai`。
+
 Textual 的 `App.run_test()` + `Pilot` 直接断言**widget 状态**——这正是行内
-实现做不到的（那边流式渲染靠 `pyte` 屏幕快照验证）。五个文件都用
+实现做不到的（那边流式渲染靠 `pyte` 屏幕快照验证）。六个文件都用
 `pytest.importorskip("textual")` 守卫，默认路径不会因缺少可选依赖而红。
 
 依赖：`textual>=8,<9`（它要求 `rich>=14.2`，与本仓 `rich>=14,<16` 相容）。

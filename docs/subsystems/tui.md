@@ -32,7 +32,7 @@ python -m openx.tui            # offline demo: no model, no network
 
 ```
 ┌ transcript ─────────────────────────── VerticalScroll ──┐
-│  ❯ explain the streaming layer                          │
+│  ❯ explain the streaming layer      ← UserMessage banner │
 │  ▸ ● Thought for 3.4s            ← collapsed by default │
 │  ▾ ● read_file (services/…)      ← expanded on click    │
 │      1 2200 lines / watermark                           │
@@ -47,10 +47,13 @@ python -m openx.tui            # offline demo: no model, no network
 ├─────────────────────────────────────────────────────────┤
 │  ✻ Thinking…  (3.4s)  ·  esc to interrupt               │  status line
 ├─────────────────────────────────────────────────────────┤
-│  Ask OpenX…   (/ pops the slash-command menu)           │  PromptEditor + SlashMenu
+│─────────────────────────────────────────────────────────│  ← #prompt-row top
+│  ❯ Ask OpenX…   (/ pops the slash-command menu)         │     #prompt-glyph + PromptEditor
+│─────────────────────────────────────────────────────────│  ← #prompt-row bottom
+│    auto  ·  1.2k in  ·  3.0k out                        │  ← #prompt-status
 ├─────────────────────────────────────────────────────────┤
-│   Agents (2)                              ← #agents-deck│  agents + plugins
-│  ❯1 explore streaming · 3 tools · 4s · ^O switch        │
+│   Agents (2) · ^O switch                  ← #agents-deck│  agents + plugins
+│  ❯1 explore streaming · 3 tools · 4s                    │
 │        ⎿  read_file(services/streaming.py)              │
 │   2 ✓ review docs · 5 tools · 9s                        │
 │   0 main · main answer                                  │
@@ -74,6 +77,38 @@ the screen's other `1fr` child, so the two never compete for height):
 
 The status line, the input line and both decks stay where they are, so following
 up on *this* subagent is still one keystroke away.
+
+### The layout is the inline one
+
+The full-screen surface does not invent its own typography — it **places** what
+the inline surface prints. Three things are shared by construction, so the two
+surfaces cannot drift apart:
+
+| shared source | what it owns | consumed by |
+|---|---|---|
+| `ui/_deck.py` | every Plan / Queue / Agents / plugin row | inline `Live` frame, `tui/deck.py::DeckView` |
+| `ui/_helpers.status_text` | the input box's status row (`auto · 1.2k in · 3.0k out`) | inline `PromptMixin._status_text`, `tui/prompt.py::PromptStatus` |
+| `ui/_style.py` | markers, colours, `spin_glyph()` (one absolute clock) | every surface, including `openx serve` |
+
+What is *not* shared is the mechanism, because the two surfaces have different
+tools:
+
+- **Spacing.** The inline surface prints blank lines — in scrollback, printing
+  is the only way to lay out. Here it is CSS `margin` on the block classes, so
+  the gap is exactly one row regardless of what was printed before; and a blank
+  `print()` never becomes a widget (`tui/app.py::_is_blank` drops standalone
+  empty lines, keeps composite renderables).
+- **The banner.** Inline builds a Rich `Table` whose width comes from
+  `Console._terminal_width`; here it is a `UserMessage` widget whose width comes
+  from the layout (the table's width is a real-terminal number, unrelated to the
+  app's width — the block would be laid out too wide and clipped). Colours still
+  come from `_style.py`; only the carrier differs.
+- **The block skin.** `Collapsible` ships with a `hkey` top border, a `$surface`
+  background and padding. Inline blocks are bare text, so all three are stripped
+  in `app.py` — otherwise every block draws a `▔▔▔` rule and a dark band.
+- **Chrome padding.** Every chrome widget is `padding: 0`: indentation comes from
+  the shared row formats (deck header 1 space, entries 2 spaces, `⎿` result
+  slot), so transcript / decks / status line / input box all start at column 0.
 
 ## The three seams
 
@@ -126,6 +161,22 @@ most cursor arithmetic on:
 `feed()` appends tokens, `freeze(elapsed)` rewrites the title to `● Thought for
 Ns`. Unlike the inline implementation, a frozen block **stays foldable** — the
 widget is still there to re-render.
+
+`UserMessage` is the fourth block: the user's turn as a full-width slab
+(`#2B2F36` background, warm-white text, bold-cyan `❯`). It exists because
+`Console.print_sent_message`'s inline path builds a Rich `Table` sized from
+`Console._terminal_width` — the real terminal's column count, which under the
+full-screen app has nothing to do with the app's width. The banner therefore
+takes its width from the layout, while its colours still come from
+`ui/_style.py` (its `DEFAULT_CSS` interpolates `USER_BANNER_BG`, so there is one
+source for the colour). The body is appended literally, never through
+`from_markup`: user input may contain `[x]`, which markup would read as a style
+tag.
+
+Code blocks are highlighted with `config.syntax_theme` (`app.syntax_theme`,
+passed into `markdown_answer` and the permission dialog's diff preview) — the
+same theme the inline transcript and `openx serve` use, so a code block does not
+change colour because the surface changed.
 
 ## Streaming
 
@@ -190,14 +241,29 @@ The inline editor is `multiline=False` with `("escape", "enter")` bound to inser
 `\n`, so "Enter submits, `Alt+Enter` breaks the line" is the same contract on
 both surfaces; the TUI only adds `Ctrl+J` (no terminal modifier support needed).
 
-**The frame grows with the content.** `_sync_height` sets
-`styles.height = rows + 2` (the two horizontal rules are one row each), taking
-`rows` from `wrapped_document.height` — the height **after** soft wrap, so a long
-single line and a multi-line paste are treated alike. It is capped at
-`MAX_ROWS = 8` and the editor scrolls internally beyond that; without the cap a
-paste would push the transcript off screen. The height is computed here rather
-than left to the framework's auto-height semantics, which is a bet not worth
-taking on a widget that also has borders.
+**The frame is the inline four-row box.** Top rule / `❯ input` / bottom rule /
+`auto · 1.2k in · 3.0k out` — the same four rows the inline surface draws, split
+across three widgets because `TextArea` has no prompt column:
+
+- `#prompt-row` (a `Horizontal`) carries the two rules as its top and bottom
+  `border` (no side borders — it is not a box), with `#prompt-glyph` (a
+  two-column gutter: `❯` plus one space) beside the editor;
+- `#prompt-status` is the fourth row, rendered by `ui/_helpers.status_text` —
+  **the same function** `PromptMixin._status_text` uses inline, fed from the same
+  two counters (`Console._input_tokens_view` / `_output_tokens_view`) and the
+  current `Console.mode`. `print_user_prompt` backfills the counters before it
+  hands control to `app.ask()`, so the numbers are live rather than always zero.
+
+`_sync_height` sets `styles.height = rows + <own border rows>`, taking `rows`
+from `wrapped_document.height` — the height **after** soft wrap, so a long
+single line and a multi-line paste are treated alike. The border rows are read
+off the widget's own styles rather than hard-coded: the main input line draws
+its rules on the parent container (0 here), while the dialog's `#modal-input`
+draws them on itself (2 there) — a constant would collapse one of the two. It is
+capped at `MAX_ROWS = 8` and the editor scrolls internally beyond that; without
+the cap a paste would push the transcript off screen. The height is computed here
+rather than left to the framework's auto-height semantics, which is a bet not
+worth taking on a widget that also has borders.
 
 **History is the inline REPL's file.** `tui/history.py` reads and appends
 `~/.openx/history` in prompt_toolkit's `FileHistory` format — a `# <timestamp>`
@@ -526,7 +592,9 @@ way: header identity/state/elapsed plus the per-surface hint, the body window
 fallback. The widget half pins `DeckView` (hidden when empty without spending a
 row, height equal to the row count, no wrapping, click never stealing the input
 focus), the compose order (`transcript` → `detail` → `plan-deck` → status line
-→ prompt → `agents-deck`), the per-turn lifecycle (`TuiStream.start()` fills all
+→ `prompt-frame` → `agents-deck`, plus the frame's own split into
+`prompt-row` / `prompt-glyph` / `prompt` / `prompt-status`), the per-turn
+lifecycle (`TuiStream.start()` fills all
 four decks, `TurnEnd` retires Agents while Plan and plugin panels stay,
 `todos[:] = …` shows up on the next tick, the fleet is reset per turn) and a
 12-row terminal where both decks stay inside their budget and the transcript
@@ -577,9 +645,20 @@ submissions land in the history file — including that repeats and blank lines 
 not. `tests/tui/conftest.py` points `HISTORY_PATH` at `tmp_path` for the whole
 directory, so no test writes into the user's real `~/.openx/history`.
 
+`tests/tui/test_layout.py` pins the layout-sharing contract: the console's
+`print_sent_message` producing a `UserMessage` widget (full app width, brackets
+rendered literally, colours interpolated from `_style.py`) instead of a sink
+`Table`; `#prompt-status` rendering exactly `ui/_helpers.status_text(...)` and
+following `Console.mode` and the two token counters; `set_status` reporting "no
+change" so the 5 Hz tick does not re-layout an identical row; blank sink items
+being dropped while composite renderables are kept; every entry getting its gap
+from CSS rather than from printed empty lines; the status line taking its glyph
+from `spin_glyph` and occupying no row when idle; `markdown_answer` carrying the
+configured syntax theme and falling back to `monokai`.
+
 Textual's `App.run_test()` + `Pilot` assert **widget state** directly, which is
 what the inline implementation cannot do — there, stream rendering is verified
-through `pyte` screen snapshots. All five files are
+through `pyte` screen snapshots. All six files are
 `pytest.importorskip("textual")`-guarded, so the default path never goes red for a
 missing optional dependency.
 

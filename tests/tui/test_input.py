@@ -40,6 +40,16 @@ def _editor(app) -> PromptEditor:
     return app.query_one("#prompt", PromptEditor)
 
 
+def _frame_height(app) -> int:
+    """整个输入框（含框线与状态行）占的终端行数。
+
+    行内那套框是 4 行：顶线 / ``❯`` 输入 / 底线 / 状态行。全屏把它拆成了
+    三个控件（``#prompt-row`` 的上下 border、编辑器、``#prompt-status``），
+    所以"框有多高"要问外层容器，而不是编辑器自己。
+    """
+    return app.query_one("#prompt-frame").size.height
+
+
 async def _type(pilot, text: str) -> None:
     for ch in text:
         await pilot.press(*ch)
@@ -179,9 +189,12 @@ class TestPromptEditorEditing:
             editor = _editor(app)
             await pilot.pause()
             assert editor.has_focus
-            # 内高 1 行 + 上下两条框线 = 3（行内的框同款）
+            # 编辑器只装内容行；框线与状态行挂在父容器上（见下面的
+            # ``_frame_height``）。行内那套 4 行框 = 顶线 / 输入 / 底线 /
+            # 状态行，全屏照抄这个结构：`❯` 必须夹在两条线之间，而 TextArea
+            # 没有 prompt 位，所以只能并排拼一个 gutter。
             assert editor.size.height == 1
-            assert editor.outer_size.height == 3
+            assert _frame_height(app) == 4, "1 行内容 + 2 条框线 + 1 行状态"
 
     async def test_ctrl_j_inserts_newline_and_grows_frame(self):
         app = OpenXTui()
@@ -193,8 +206,8 @@ class TestPromptEditorEditing:
             await pilot.press("ctrl+j")
             await _type(pilot, "there")
             assert editor.value == "hi\nthere"
-            assert editor.size.height == 2, "两行内容 → 框长到两行"
-            assert editor.outer_size.height == 4, "内容两行 + 上下框线各一行"
+            assert editor.size.height == 2, "两行内容 → 输入区两行"
+            assert _frame_height(app) == 5, "内容两行 + 两条框线 + 状态行"
 
     async def test_alt_enter_and_shift_enter_also_break_the_line(self):
         """``Alt+Enter`` 是终端最可靠的换行键（``ESC CR`` 可区分）；``Shift+Enter``
@@ -276,7 +289,8 @@ class TestPromptEditorEditing:
             editor.load_text("\n".join(str(i) for i in range(30)))
             await pilot.pause()
             assert editor.size.height == MAX_ROWS
-            assert editor.outer_size.height == MAX_ROWS + 2
+            assert _frame_height(app) == MAX_ROWS + 3, (
+                "内容上限 + 两条框线 + 状态行")
 
     async def test_value_property_is_input_compatible(self):
         """``Input.value`` 的对位——其余代码只认这个面。"""

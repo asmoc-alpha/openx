@@ -53,7 +53,10 @@ DECK_QUEUE_ROWS = 4
 DECK_FLEET_ROWS = 4
 
 #: 舰队头行的操作提示（行内）：``↓`` 选中 + ``↵`` 确认切主视图。
-FLEET_HINT_INLINE = "· ↓ select · ↵ view"
+#: 前导空格的用途：头行是 ``Agents (2)`` + 提示拼起来的，提示自带 ``·``
+#: 分隔点——不给空格就会印成 ``Agents (2)· ↓ select``（两个界面同错，
+#: 因为行格式只有这一份）。
+FLEET_HINT_INLINE = " · ↓ select · ↵ view"
 #: 子代理详情视图头行的操作提示（行内）：``↑``/``↓`` 在视图间循环、
 #: ``alt+0`` 回主视图。
 DETAIL_HINT_INLINE = "↑/↓ switch · alt+0 back"

@@ -128,7 +128,8 @@ class StreamView:
         if self._answer is None:
             # 新的一段（回合开头，或上一个工具块之后）：行内 _segments 的
             # text/tool 交替语义在此等价实现。
-            self._answer = self._app.write(markdown_answer(""))
+            self._answer = self._app.write(
+                markdown_answer("", theme=self._theme))
             self._answer_text = ""
             self._last_render = 0.0
         self._answer_text += text
@@ -142,7 +143,17 @@ class StreamView:
     def _render_answer(self) -> None:
         if self._answer is None:
             return
-        self._answer.update(markdown_answer(self._answer_text))
+        self._answer.update(markdown_answer(self._answer_text,
+                                            theme=self._theme))
+
+    @property
+    def _theme(self) -> str:
+        """代码高亮主题：与行内转录同一份（``config.syntax_theme``）。
+
+        答案里的代码块配色不该因为"换了个界面"就换一套——主题由 app 统一
+        给出，取不到时退回 ``markdown_answer`` 的默认值。
+        """
+        return str(getattr(self._app, "syntax_theme", None) or "monokai")
 
     def _close_answer(self) -> None:
         """当前文本段结束（工具块插入 / 回合收尾）：补最后一次重渲。"""

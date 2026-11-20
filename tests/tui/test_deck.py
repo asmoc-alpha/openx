@@ -785,13 +785,31 @@ def _make_stream(app, *, console=None, todos=None, fleet=None, panels=None):
 
 class TestDeckLayout:
     async def test_compose_order(self):
-        """计划/队列在输入框**之上**、Agents 与插件面板在**之下**（同行内）。"""
+        """计划/队列在输入框**之上**、Agents 与插件面板在**之下**（同行内）。
+
+        输入框本身是一组控件（``#prompt-frame``：``#prompt-row`` 的上下框线 +
+        ``❯`` gutter + 编辑器 + ``#prompt-status``），所以"输入框在哪"问的是
+        那个外层容器——它的位置就是行内 4 行框的位置。
+        """
         app = OpenXTui()
         async with app.run_test(size=(80, 30)):
             order = [w.id for w in app.screen.children if getattr(w, "id", None)]
             assert order.index("plan-deck") < order.index("spinner")
-            assert order.index("spinner") < order.index("prompt")
-            assert order.index("prompt") < order.index("agents-deck")
+            assert order.index("spinner") < order.index("prompt-frame")
+            assert order.index("prompt-frame") < order.index("agents-deck")
+
+    async def test_prompt_frame_is_the_inline_four_row_box(self):
+        """行内框的四段从属关系：框线在外层、``❯`` 与编辑器并排、状态行在框下。"""
+        app = OpenXTui()
+        async with app.run_test(size=(80, 30)) as pilot:
+            await pilot.pause()
+            frame = app.query_one("#prompt-frame")
+            row = frame.query_one("#prompt-row")
+            assert row.query_one("#prompt-glyph").visual.plain == "❯"
+            assert row.query_one("#prompt", PromptEditor).has_focus
+            status = frame.query_one("#prompt-status")
+            assert status.region.y > row.region.y, "状态行在底框线之下"
+            assert "in" in status.visual.plain and "out" in status.visual.plain
 
     async def test_decks_do_not_starve_the_transcript(self):
         """矮终端上两个 deck 都被预算压住，转录仍有可见行数。"""

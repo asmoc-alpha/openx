@@ -53,8 +53,9 @@ from ..ui._deck import (
 
 #: 舰队头行的操作提示（全屏）：``Ctrl+O`` 循环切换主视图与各子代理详情。
 #: 行内是 ``↓`` 选中 + ``↵`` 确认——同一块面板、不同按键，故提示文案按界面
-#: 传参（见 ``ui/_deck.fleet_lines`` 的 ``hints``）。
-FLEET_HINT_TUI = "· ^O switch"
+#: 传参（见 ``ui/_deck.fleet_lines`` 的 ``hints``）；前导空格与行内那份同源
+#: （``Agents (2)`` 与 ``·`` 之间必须隔开）。
+FLEET_HINT_TUI = " · ^O switch"
 #: 详情视图头行的操作提示（全屏）：``Ctrl+O`` 下一个、``alt+0`` 回主视图。
 DETAIL_HINT_TUI = "^O next · alt+0 main"
 

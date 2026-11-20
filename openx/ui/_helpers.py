@@ -118,6 +118,37 @@ def fmt_tokens(n: int) -> str:
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
 
+def status_text(mode: str, input_tokens: int = 0,
+                output_tokens: int = 0) -> Text:
+    """输入框状态行 ``  auto  ·  1.2k in  ·  3.0k out``（单行 ``Text``）。
+
+    **行内与全屏共用这一份**：行内是 ``PromptMixin._status_text`` 的返回值
+    （塞进 4 行框的第 4 行），全屏是 ``tui/prompt.py::PromptStatus`` 的整行
+    内容。两侧逐字一致是硬要求——同一个用户在两个界面间来回切换时，状态行
+    的数字与配色不该跳变（``fmt_tokens`` 的注释已经为换算定过同样的规矩，
+    这里把它扩到整行）。
+
+    层次沿用 ``_style.py`` 的单强调色纪律：**模式名是唯一的着色点**
+    （``ACCENT``），``·``/``in``/``out`` 一律 dim 退居背景；未知模式给黄色
+    ——那是"配置出错了"的语义，不是装饰。
+    """
+    i_tok = fmt_tokens(input_tokens)
+    o_tok = fmt_tokens(output_tokens)
+    mode_style = ACCENT if mode in ("auto", "plan", "manual") else "yellow"
+    text = Text.from_markup(
+        f"  [{mode_style}]{mode}[/{mode_style}]"
+        f"  [{DIM}]·[/{DIM}]"
+        f"  [{DIM}]{i_tok} in[/{DIM}]"
+        f"  [{DIM}]·[/{DIM}]"
+        f"  [{DIM}]{o_tok} out[/{DIM}]"
+    )
+    # 单行不变量：行内靠它钉死"框恒四行"（折行会让擦除行数算错），全屏靠它
+    # 钉死"状态行 ≡ 1 终端行"（同 _deck.py 的 deck 行几何）。
+    text.no_wrap = True
+    text.overflow = "ellipsis"
+    return text
+
+
 def done_line(elapsed: float, verb: Optional[str] = None,
               suffix: str = "") -> Text:
     """回合结束行 ``✻ Cooked for 42s``（单行 Text）。
@@ -159,4 +190,9 @@ if __name__ == "__main__":
     assert done_line(42, verb="Cooked").plain == "✻ Cooked for 42s"
     assert len(DONE_VERBS) == 8
     print("done_line:", repr(done_line(62, verb="Baked").plain))
+    _st = status_text("auto", 1234, 56)
+    assert _st.plain.strip() == "auto  ·  1.2k in  ·  56 out", _st.plain
+    assert _st.no_wrap is True
+    assert status_text("bogus").spans[0].style == "yellow"
+    print("status_text:", repr(_st.plain))
     print("openx/ui/_helpers.py OK ✓")

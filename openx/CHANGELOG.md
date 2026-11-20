@@ -4,6 +4,51 @@ All notable changes to OpenX. One `## <version> — <title>` section per release
 newest first; parsed at runtime by `openx/changelog.py` into the startup panel
 and `/release-notes`.
 
+## 0.1.38 — The full-screen surface draws the inline box
+
+- **The full-screen TUI now lays out what the inline surface prints, instead of
+  approximating it.** The input line was two rules with a `TextArea` between them; the
+  user's turn was a Rich `Table` whose width came from `Console._terminal_width` (the
+  real terminal's column count, which under the app has nothing to do with the app's
+  width — the slab was laid out too wide and clipped); blocks carried `Collapsible`'s
+  default skin (`hkey` top border, `$surface` background, padding), so a screen of
+  twelve blocks was twelve `▔▔▔` rules and twelve dark bands; and chrome each added
+  `padding: 0 1`, putting the transcript, the decks, the status line and the input box
+  one column apart. All four are gone, and the result is the inline layout column for
+  column.
+- **The input box is the inline four-row box**: top rule / `❯ input` / bottom rule /
+  `auto · 1.2k in · 3.0k out`. It is assembled from three widgets because `TextArea` has
+  no prompt column — `#prompt-row` carries the rules as its top and bottom border,
+  `#prompt-glyph` is the `❯` gutter, `#prompt-status` is the fourth row. The status text
+  comes from the new `ui/_helpers.status_text`, **the same function** the inline
+  `PromptMixin._status_text` calls, fed from the same two counters
+  (`Console._input_tokens_view` / `_output_tokens_view`, now backfilled by
+  `print_user_prompt` before it hands over to `app.ask()`) and the current
+  `Console.mode`. A row that reads the same numbers on both surfaces cannot drift.
+- **`_sync_height` asks the widget for its own border rows** instead of assuming two:
+  the main input line draws its rules on the parent container (0 rows), while the
+  dialog's `#modal-input` draws them on itself (2 rows). A hard-coded constant collapses
+  one of the two — which is exactly what the first cut did to the `/skill add` dialog.
+- **`UserMessage` is the banner block**, not a sink `Table`: `ui/_style.py`'s
+  `USER_BANNER_BG` / `USER_BANNER_TEXT` interpolated into its `DEFAULT_CSS`, `❯` from the
+  same accent constant, body appended literally (user input may contain `[x]`, which
+  markup would swallow as a style tag).
+- **Spacing is a layout concern now.** The inline surface prints blank lines because in
+  scrollback printing is the only tool; here the gap is CSS `margin` on the block
+  classes, and `_is_blank` drops standalone empty `print()`s on the way in (composite
+  renderables are kept — their blank lines are content). Entry rhythm is exactly one row
+  instead of "whatever was printed".
+- **The status line shares the clock**: `spin_glyph()` from `ui/_style.py`, the same
+  absolute-time frame function the deck's running items use, so the spinner, the plan's
+  in-progress row and a running subagent turn in phase. And it hides itself when idle
+  (`display = False`) — a blank row is a row of viewport.
+- **Code highlighting follows `config.syntax_theme`** (`app.syntax_theme` →
+  `markdown_answer` and the permission dialog's diff preview) instead of hard-coded
+  `monokai`, so a code block does not change colour because the surface changed.
+- **Fixed in passing:** the Agents header printed `Agents (2)· ^O switch` — no space
+  before the separator. The row format is shared, so the inline surface had the same
+  bug; both are fixed at the source (`ui/_deck.py`).
+
 ## 0.1.37 — The plan stops lying when nobody updates it
 
 - **A stale plan is worse than no plan.** The Plan panel renders `agent.todos`

@@ -722,7 +722,8 @@ class TestScrollbarHidden:
                 transcript.scrollable_content_region.width
                 == transcript.content_region.width
             ), "滚动条槽位不得从正文里切走宽度"
-            assert transcript.scrollable_content_region.width == 78  # 80 - 左右 padding
+            assert transcript.scrollable_content_region.width == 80, (
+                "左沿对齐列 0（缩进由共用行格式自带，chrome 不再自己加 padding）")
 
     async def test_scrolling_still_works_without_scrollbar(self):
         from textual.widgets import Label

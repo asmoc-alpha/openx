@@ -22,7 +22,7 @@ Unicode 近似，与行内逐字一致）。
 from __future__ import annotations
 
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from rich.markdown import Markdown
 from rich.text import Text
@@ -31,7 +31,17 @@ from textual.widgets import Collapsible, Static
 from ..ui._diff import TEXT_OP_TOOLS, colorized_output_lines, text_op_lines
 from ..ui._helpers import fmt_duration
 from ..ui._math_text import render_math
-from ..ui._style import DIM, ERROR_STYLE, MARK_INFO, MARK_PENDING
+from ..ui._style import (
+    ACCENT,
+    ACCENT_BOLD,
+    DIM,
+    ERROR_STYLE,
+    MARK_INFO,
+    MARK_PENDING,
+    USER_BANNER_BG,
+    USER_BANNER_TEXT,
+    spin_glyph,
+)
 
 #: thinking 正文的样式：纯 dim 文本（行内实现同款）
 THINKING_STYLE = DIM
@@ -39,9 +49,14 @@ THINKING_STYLE = DIM
 BODY_CLASS = "block-body"
 
 
-def markdown_answer(text: str) -> Markdown:
-    """答案文本 → Rich Markdown（先做数学记号转换，与行内一致）。"""
-    return Markdown(render_math(text), code_theme="monokai")
+def markdown_answer(text: str, theme: str = "monokai") -> Markdown:
+    """答案文本 → Rich Markdown（先做数学记号转换，与行内一致）。
+
+    ``theme`` 由调用方从 ``config.syntax_theme`` 取（``app.syntax_theme``）：
+    代码块配色必须与行内转录、``openx serve`` 三处同源，硬编码一个主题会让
+    同一次会话在两个界面里看到两种高亮。默认值仅保住"直接构造"的调用点。
+    """
+    return Markdown(render_math(text), code_theme=theme)
 
 
 class ThinkingBlock(Collapsible):
@@ -209,39 +224,91 @@ class ToolBlock(Collapsible):
         self._sync_body()
 
 
+class UserMessage(Static):
+    """用户回合的横幅块：深石板底 + 暖白字 + bold cyan ``❯``。
+
+    **这是行内 ``print_sent_message`` 的控件对位**，不是"再画一个差不多的
+    块"：配色常量（``USER_BANNER_BG`` / ``USER_BANNER_TEXT``）、左标记字形、
+    以及"正文一律字面追加"的纪律全部来自同一处 ``ui/_style.py`` /
+    ``ui/_components/prompt.py``——两个界面里同一句话必须长成同一个样子。
+
+    为什么在 TUI 侧重画而不是让 Rich ``Table`` 原样进 ``Static``：那条路
+    的宽度取自 ``Console._terminal_width``（真终端列数），全屏界面下它与 app
+    的实际宽度无关，色块会按旧宽铺开再被裁掉。这里由 Textual 给宽度，
+    永远对。
+
+    背景走控件 CSS（``background``）而不是 Rich 的行级 style：Textual 的
+    ``Static`` 会让 Rich 的 ``on <color>`` 只覆盖文字所在单元格，而横幅要
+    的是通栏色块。
+    """
+
+    # 背景走控件 CSS（``background``）而不是 Rich 的行级 style：Textual 的
+    # ``Static`` 会让 Rich 的 ``on <color>`` 只覆盖文字所在单元格，而横幅要
+    # 的是通栏色块。色值仍从 ``ui/_style.py`` 插值进来——**不复制字面量**，
+    # 行内与全屏的横幅颜色只能有一个来源。
+    DEFAULT_CSS = f"""
+    UserMessage {{
+        width: 100%;
+        height: auto;
+        background: {USER_BANNER_BG};
+        padding: 0 1;
+        margin: 1 0 1 0;
+    }}
+    """
+
+    def __init__(self, text: str, **kwargs: Any) -> None:
+        # 字面 append：用户输入可含 ``[x]`` 一类方括号，from_markup 会误当
+        # 样式标签（轻则渲染错乱，重则 MarkupError）——与行内横幅同一条纪律。
+        body = Text()
+        body.append("❯ ", style=ACCENT_BOLD)
+        body.append(text, style=USER_BANNER_TEXT)
+        super().__init__(body, classes="user-message", **kwargs)
+
+
 class StatusLine(Static):
     """一行状态（转帧 + 标签 + 耗时），对应行内实现的 spinner 行。
 
-    渲染频率由 app 的定时器控制（默认 8Hz）；标签在 ``Thinking…`` 与
-    ``Answering…`` 之间切换，与行内实现同款文案。
+    两个承重点：
+
+    1. **转帧取绝对时钟**（``ui/_style.spin_glyph``）：状态行、Plan 面板的
+       进行中项、Agents 面板的运行中子代理在同一屏上，各自算相位就会看到
+       三根不同步的转针。
+    2. **空闲即隐藏**（``display = False``）：空白的一行不该占掉视口——
+       行内那边 spinner 门与 deck 门同为 ``not _done``，同一个意思。
     """
 
-    FRAMES = ("·", "✢", "✳", "✶", "✻", "✽")
-
-    def __init__(self, **kwargs) -> None:
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(Text(""), **kwargs)
-        self._tick = 0
         self._label: Optional[str] = None
         self._t0: float = 0.0
+        self.display = False   # 出厂即隐藏：空闲时连 1 行都不占
 
     def set_busy(self, label: Optional[str], *, started_at: float = 0.0) -> None:
         self._label = label
         self._t0 = started_at
+        if not label:
+            self.update(Text(""))
+            self.display = False
+            return
+        self.display = True
         self._render_frame()
 
     def _render_frame(self) -> None:
+        """与行内 ``StreamingService._spinner_text`` 逐字同款的行文本。"""
         if not self._label:
-            self.update(Text(""))
             return
         elapsed = max(0.0, time.monotonic() - self._t0) if self._t0 else 0.0
-        glyph = self.FRAMES[self._tick % len(self.FRAMES)]
-        self._tick += 1
         text = Text()
-        text.append(f"  {glyph} ", style="cyan")
+        text.append(f"  {spin_glyph()} ", style=ACCENT)
         text.append(self._label)
-        if elapsed:
-            text.append(f"  ({fmt_duration(elapsed)})  ·  esc to interrupt",
-                        style=DIM)
+        # "esc to interrupt" 常驻：思考与输出阶段都可打断，能力必须可见
+        # （行内 v0.4.1 的定稿理由，两个界面同一句话）。
+        text.append(f"  ({fmt_duration(elapsed)})  ·  esc to interrupt",
+                    style=DIM)
+        # 1 行 ≡ 1 终端行（同 deck 行几何）：贴边那一行进位时折行会把下面
+        # 的框顶下去。
+        text.no_wrap = True
+        text.overflow = "ellipsis"
         self.update(text)
 
 
@@ -250,5 +317,6 @@ __all__ = [
     "StatusLine",
     "ThinkingBlock",
     "ToolBlock",
+    "UserMessage",
     "markdown_answer",
 ]
