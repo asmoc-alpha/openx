@@ -43,7 +43,14 @@ from rich.markup import escape
 from rich.text import Text
 
 from ..ui.input_capture import InputCapture
-from ..ui._helpers import DONE_VERBS, done_line, fmt_duration
+from ..ui._helpers import (
+    DONE_VERBS,
+    GROUP_MIN,
+    GROUP_PHRASES,
+    done_line,
+    fmt_duration,
+    group_summary,
+)
 # 文本操作（create/update/delete）的变更前后对比渲染：分类 + 多语言高亮 diff
 # （纯展示层，见 ui/_diff.py）。
 from ..ui._diff import (
@@ -214,23 +221,13 @@ _GUTTER = GUTTER    # Claude Code 结果槽线符号（U+23BF；定义在 ui/_st
 # 预览，"只有一条却折起来"是净损失。组内明细在固化前可经 Ctrl+T 展开
 # （复用全局展开开关），固化后定格为摘要行——已打印行不可重写（同
 # thinking 的提示生命周期纪律）。
-_GROUP_MIN = 2
-# 工具名 → (族 bucket, 单数短语, 复数短语)。同族共用一个 bucket：计数
-# 归并、短语只出现一次（grep/glob 都是 "Searched N patterns"，四个 git
-# 查询都是 "Ran N git commands"）。
-_GROUP_PHRASES: dict = {
-    "read_file":      ("read",   "Read {n} file",            "Read {n} files"),
-    "grep":           ("search", "Searched {n} pattern",     "Searched {n} patterns"),
-    "glob":           ("search", "Searched {n} pattern",     "Searched {n} patterns"),
-    "list_directory": ("list",   "Listed {n} directory",     "Listed {n} directories"),
-    "git_status":     ("git",    "Ran {n} git command",      "Ran {n} git commands"),
-    "git_diff":       ("git",    "Ran {n} git command",      "Ran {n} git commands"),
-    "git_log":        ("git",    "Ran {n} git command",      "Ran {n} git commands"),
-    "git_branch":     ("git",    "Ran {n} git command",      "Ran {n} git commands"),
-    "shell":          ("shell",  "Ran {n} command",          "Ran {n} commands"),
-    "web_fetch":      ("web",    "Fetched {n} page",         "Fetched {n} pages"),
-    "web_search":     ("web",    "Searched the web {n} time", "Searched the web {n} times"),
-}
+#
+# 聚合白名单（GROUP_PHRASES）与摘要措辞（group_summary）已经上移到
+# ui/_helpers.py——全屏 TUI 的工具块聚合（tui/view.py）用同一份，两个
+# 界面里"哪条命令能折、折完念什么"只能有一个答案。此处保留私有别名，
+# 既有引用与文档不动。
+_GROUP_MIN = GROUP_MIN
+_GROUP_PHRASES = GROUP_PHRASES
 
 
 @dataclass
@@ -280,33 +277,8 @@ def _chunk_is_running(kind: str, meta: Any) -> bool:
 
 
 def _group_summary(records: list) -> str:
-    """聚合组 → 摘要短语串（按族**首次出现序**，计数归并，单复数正确）。
-
-    顺序按实际发生序而非固定表序：先读后搜与先搜后读读法不同，摘要
-    要如实反映。未知工具名跳过（不认识的调用不进组，本不该出现）。
-    """
-    order: list = []
-    counts: dict = {}
-    tmpl: dict = {}
-    for rec in records:
-        entry = _GROUP_PHRASES.get(rec.name)
-        if entry is None:
-            continue
-        bucket, sing, plur = entry
-        if bucket not in counts:
-            counts[bucket] = 0
-            order.append(bucket)
-            tmpl[bucket] = (sing, plur)
-        counts[bucket] += 1
-    phrases = [
-        (tmpl[b][0] if counts[b] == 1 else tmpl[b][1]).format(n=counts[b])
-        for b in order
-    ]
-    # 只有首个短语首字母大写：逗号连读是**一个句子**（"Read 2 files,
-    # ran 1 command"），每段都大写会读成三个标题。
-    return ", ".join(
-        [phrases[0]] + [p[0].lower() + p[1:] for p in phrases[1:]]
-    )
+    """聚合组 → 摘要短语串（实现已上移 ``ui/_helpers.group_summary``）。"""
+    return group_summary(rec.name for rec in records)
 
 
 class _LiveView:

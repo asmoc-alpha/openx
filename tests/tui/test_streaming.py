@@ -29,7 +29,11 @@ from openx.agent import ToolResultEvent, ToolStartEvent                 # noqa: 
 from openx.config import OpenXConfig                                    # noqa: E402
 from openx.kernel.reasoning.provider import StreamReasoning             # noqa: E402
 from openx.tui.app import OpenXTui, RichEntry                           # noqa: E402
-from openx.tui.blocks import ThinkingBlock, ToolBlock                   # noqa: E402
+from openx.tui.blocks import (                                          # noqa: E402
+    ThinkingBlock,
+    ToolBlock,
+    ToolGroupBlock,
+)                                                                       # noqa: E402
 from openx.tui.stream import TuiStream, arg_summary                     # noqa: E402
 from openx.tui.view import BUSY_PLACEHOLDER, IDLE_PLACEHOLDER           # noqa: E402
 from openx.ui.console import Console                                    # noqa: E402
@@ -190,32 +194,34 @@ class TestToolBlocks:
             assert "boom" in block.body.visual.plain
 
     async def test_parallel_same_name_paired_by_call_id(self):
-        """并行同名工具：两个 ``read_file`` 各自的结果必须落到自己块里。
+        """并行同名工具：两个 ``bash`` 各自的结果必须落到自己块里。
 
         行内实现按"同名首个 running"配对（并行同名是它的已知弱点）；
         事件带 ``call_id`` 时这里能精确配对——这条测试钉住那个差别。
+        （用不可聚合的工具名：可聚合的并行调用会被折进 ToolGroupBlock，
+        块本身不再留守——那是 TestToolGrouping 的辖区。）
         """
         app = OpenXTui()
         async with app.run_test(size=(100, 30)) as pilot:
             stream = TuiStream(_console(), app=app)
             stream.start()
-            stream.feed(ToolStartEvent(name="read_file", arguments='{"file_path":"a"}',
+            stream.feed(ToolStartEvent(name="bash", arguments='{"command":"ls a"}',
                                        call_id="A"))
-            stream.feed(ToolStartEvent(name="read_file", arguments='{"file_path":"b"}',
+            stream.feed(ToolStartEvent(name="bash", arguments='{"command":"ls b"}',
                                        call_id="B"))
             await _settle(pilot)
             # 结果**乱序**回传：B 先到
-            stream.feed(ToolResultEvent(name="read_file", output="content-b",
+            stream.feed(ToolResultEvent(name="bash", output="content-b",
                                         call_id="B"))
-            stream.feed(ToolResultEvent(name="read_file", output="content-a",
+            stream.feed(ToolResultEvent(name="bash", output="content-a",
                                         call_id="A"))
             await _settle(pilot)
 
             blocks = list(app.query(ToolBlock))
             assert len(blocks) == 2
-            by_title = {b.title: b for b in blocks}
-            a_block = next(b for t, b in by_title.items() if "(a)" in t)
-            b_block = next(b for t, b in by_title.items() if "(b)" in t)
+            by_title = {b.title.plain: b for b in blocks}
+            a_block = next(b for t, b in by_title.items() if "(ls a)" in t)
+            b_block = next(b for t, b in by_title.items() if "(ls b)" in t)
             assert a_block.body.visual.plain == "content-a"
             assert b_block.body.visual.plain == "content-b"
 
@@ -257,6 +263,200 @@ class TestToolBlocks:
             blocks = list(app.query(ToolBlock))
             assert len(blocks) == 1 and blocks[0].status == "done"
             assert "audit auth" in blocks[0].title
+
+
+class TestToolGrouping:
+    """工具聚合（对标 Claude Code 折叠摘要）的全屏对位回归。
+
+    行内实现（``tests/services/test_tool_grouping.py``）用 pyte 屏幕快照
+    钉住同一组语义；全屏这边断言的是 widget 树的形态：何时折成
+    ``ToolGroupBlock``、何时保持逐条、何时隔断。
+    """
+
+    async def test_consecutive_groupable_calls_fold_into_one_summary(self):
+        """连续已完成的可聚合调用 → 一个摘要块，逐条块不再留守。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _run_turn(app, pilot, [
+                ToolStartEvent(name="shell", arguments='{"command":"ls"}',
+                               call_id="c1"),
+                ToolResultEvent(name="shell", output="a.py\nb.py", call_id="c1"),
+                ToolStartEvent(name="read_file", arguments='{"file_path":"a.py"}',
+                               call_id="c2"),
+                ToolResultEvent(name="read_file", output="x = 1", call_id="c2"),
+            ])
+            groups = list(app.query(ToolGroupBlock))
+            assert len(groups) == 1, "连续两条可聚合调用必须折成一个摘要块"
+            assert not list(app.query(ToolBlock)), "成员块折起后不再留守"
+            assert "Ran 1 command" in groups[0].title.plain
+            assert "read 1 file" in groups[0].title.plain  # 连读句：仅首短语大写
+
+    async def test_single_groupable_call_stays_individual(self):
+        """单条不聚合（GROUP_MIN）：头行 + 结果预览本来就是一行的事。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _run_turn(app, pilot, [
+                ToolStartEvent(name="read_file", arguments='{"file_path":"a.py"}',
+                               call_id="c1"),
+                ToolResultEvent(name="read_file", output="x = 1", call_id="c1"),
+            ])
+            assert not list(app.query(ToolGroupBlock))
+            blocks = list(app.query(ToolBlock))
+            assert len(blocks) == 1 and blocks[0].status == "done"
+
+    async def test_run_grows_after_first_fold(self):
+        """组已存在时，后续可聚合调用完成即折入——计数随涨，不另起组。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            stream = TuiStream(_console(), app=app)
+            stream.start()
+            for i in range(3):
+                stream.feed(ToolStartEvent(
+                    name="shell", arguments=f'{{"command":"cmd{i}"}}',
+                    call_id=f"c{i}"))
+                stream.feed(ToolResultEvent(
+                    name="shell", output=f"out{i}", call_id=f"c{i}"))
+                await _settle(pilot)
+            groups = list(app.query(ToolGroupBlock))
+            assert len(groups) == 1, "同一 run 只有一个摘要块"
+            assert "Ran 3 commands" in groups[0].title.plain
+
+    async def test_error_breaks_run_and_stays_visible(self):
+        """错误逐条可见（红色块 = 审计语义）且隔断 run。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _run_turn(app, pilot, [
+                ToolStartEvent(name="shell", arguments='{"command":"ls"}',
+                               call_id="c1"),
+                ToolResultEvent(name="shell", output="a.py", call_id="c1"),
+                ToolStartEvent(name="shell", arguments='{"command":"boom"}',
+                               call_id="c2"),
+                ToolResultEvent(name="shell", output="boom", is_error=True,
+                                call_id="c2"),
+                ToolStartEvent(name="shell", arguments='{"command":"ls"}',
+                               call_id="c3"),
+                ToolResultEvent(name="shell", output="b.py", call_id="c3"),
+            ])
+            assert not list(app.query(ToolGroupBlock)), \
+                "错误隔断了 run，两侧各只剩单条，不满足聚合下限"
+            blocks = list(app.query(ToolBlock))
+            assert len(blocks) == 3
+            assert [b.status for b in blocks] == ["done", "error", "done"]
+
+    async def test_text_breaks_run(self):
+        """正文段隔断 run（同行内 text 段语义）：叙述把两侧探查隔成两批。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _run_turn(app, pilot, [
+                ToolStartEvent(name="shell", arguments='{"command":"ls"}',
+                               call_id="c1"),
+                ToolResultEvent(name="shell", output="a.py", call_id="c1"),
+                "看一眼结果再说。\n",
+                ToolStartEvent(name="shell", arguments='{"command":"pwd"}',
+                               call_id="c2"),
+                ToolResultEvent(name="shell", output="/tmp", call_id="c2"),
+            ])
+            assert not list(app.query(ToolGroupBlock)), \
+                "正文隔断后两侧各单条，不聚合"
+
+    async def test_non_groupable_tool_breaks_run(self):
+        """写操作插入隔断 run：改了什么必须逐条可见。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _run_turn(app, pilot, [
+                ToolStartEvent(name="shell", arguments='{"command":"ls"}',
+                               call_id="c1"),
+                ToolResultEvent(name="shell", output="a.py", call_id="c1"),
+                ToolStartEvent(name="edit_file",
+                               arguments='{"file_path":"a.py", '
+                                         '"old_text":"x", "new_text":"y"}',
+                               call_id="c2"),
+                ToolResultEvent(name="edit_file",
+                                output="Replaced 1 occurrence(s) in a.py",
+                                call_id="c2"),
+                ToolStartEvent(name="shell", arguments='{"command":"pwd"}',
+                               call_id="c3"),
+                ToolResultEvent(name="shell", output="/tmp", call_id="c3"),
+            ])
+            assert not list(app.query(ToolGroupBlock))
+            assert len(list(app.query(ToolBlock))) == 3
+
+    async def test_parallel_members_wait_until_all_finish(self):
+        """并行可聚合调用：还有一个在跑就不折——"进行中"绝不藏进"已完成"。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            stream = TuiStream(_console(), app=app)
+            stream.start()
+            stream.feed(ToolStartEvent(name="shell", arguments='{"command":"a"}',
+                                       call_id="A"))
+            stream.feed(ToolStartEvent(name="shell", arguments='{"command":"b"}',
+                                       call_id="B"))
+            stream.feed(ToolResultEvent(name="shell", output="out-a", call_id="A"))
+            await _settle(pilot)
+            # B 还在跑：不折，两条逐条块都在
+            assert not list(app.query(ToolGroupBlock))
+            assert len(list(app.query(ToolBlock))) == 2
+
+            stream.feed(ToolResultEvent(name="shell", output="out-b", call_id="B"))
+            await _settle(pilot)
+            groups = list(app.query(ToolGroupBlock))
+            assert len(groups) == 1 and "Ran 2 commands" in groups[0].title.plain
+            assert not list(app.query(ToolBlock))
+
+    async def test_expanded_group_lists_members_with_previews(self):
+        """展开态：逐条明细（名字 + 参数摘要 + ⎿ 结果预览，超行截断）。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _run_turn(app, pilot, [
+                ToolStartEvent(name="shell", arguments='{"command":"ls -la"}',
+                               call_id="c1"),
+                ToolResultEvent(name="shell",
+                                output="\n".join(f"line{i}" for i in range(10)),
+                                call_id="c1"),
+                ToolStartEvent(name="grep", arguments='{"pattern":"def _"}',
+                               call_id="c2"),
+                ToolResultEvent(name="grep", output="a.py:1:def _f", call_id="c2"),
+            ])
+            group = app.query_one(ToolGroupBlock)
+            group.collapsed = False
+            await _settle(pilot)
+            body = group.body.visual.plain
+            assert "shell" in body and "(ls -la)" in body
+            assert "grep" in body and "(def _)" in body
+            assert "a.py:1" in body
+            assert "… +7 lines" in body, "预览截断要给出剩余行数"
+
+    async def test_group_title_survives_markup_hostile_summary(self):
+        """标题含模型参数（可能有 ``[/]``）：Text 化标题不炸（MarkupError）。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _run_turn(app, pilot, [
+                ToolStartEvent(name="shell",
+                               arguments='{"command":"grep -o \'[/]\' x"}',
+                               call_id="c1"),
+                ToolResultEvent(name="shell", output="[/]", call_id="c1"),
+                ToolStartEvent(name="shell", arguments='{"command":"pwd"}',
+                               call_id="c2"),
+                ToolResultEvent(name="shell", output="/tmp", call_id="c2"),
+            ])
+            group = app.query_one(ToolGroupBlock)
+            assert "Ran 2 commands" in group.title.plain
+
+    async def test_reasoning_does_not_break_run(self):
+        """推理不隔断 run（同行内：reasoning 走独立缓冲、不进 _segments）。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _run_turn(app, pilot, [
+                ToolStartEvent(name="shell", arguments='{"command":"ls"}',
+                               call_id="c1"),
+                ToolResultEvent(name="shell", output="a.py", call_id="c1"),
+                StreamReasoning("再查一个。"),
+                ToolStartEvent(name="shell", arguments='{"command":"pwd"}',
+                               call_id="c2"),
+                ToolResultEvent(name="shell", output="/tmp", call_id="c2"),
+            ])
+            groups = list(app.query(ToolGroupBlock))
+            assert len(groups) == 1 and "Ran 2 commands" in groups[0].title.plain
 
 
 class TestToolBlockDiff:

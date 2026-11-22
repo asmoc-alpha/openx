@@ -149,6 +149,68 @@ def status_text(mode: str, input_tokens: int = 0,
     return text
 
 
+# ── 工具调用聚合摘要（对标 Claude Code 折叠摘要）───────────────────
+
+#: 可聚合工具 → ``(族, 单数模板, 复数模板)``。族把同类调用归并计数（四个
+#: ``git_*`` 名字同属 "git"）；模板里的 ``{n}`` 是该族计数。
+#:
+#: **行内与全屏共用这一份**：行内 ``_grouped_segments``（services/streaming）
+#: 与全屏的运行跟踪（``tui/view.py``）都查它——哪些调用算"只读探查、可以
+#: 折起来"、折起来之后那行摘要怎么念，两个界面只能有一个答案（同行内
+#: ``_deck.py`` 对 deck 行格式的纪律）。
+GROUP_PHRASES: dict = {
+    "read_file":      ("read",   "Read {n} file",             "Read {n} files"),
+    "grep":           ("search", "Searched {n} pattern",      "Searched {n} patterns"),
+    "glob":           ("search", "Searched {n} pattern",      "Searched {n} patterns"),
+    "list_directory": ("list",   "Listed {n} directory",      "Listed {n} directories"),
+    "git_status":     ("git",    "Ran {n} git command",       "Ran {n} git commands"),
+    "git_diff":       ("git",    "Ran {n} git command",       "Ran {n} git commands"),
+    "git_log":        ("git",    "Ran {n} git command",       "Ran {n} git commands"),
+    "git_branch":     ("git",    "Ran {n} git command",       "Ran {n} git commands"),
+    "shell":          ("shell",  "Ran {n} command",           "Ran {n} commands"),
+    "web_fetch":      ("web",    "Fetched {n} page",          "Fetched {n} pages"),
+    "web_search":     ("web",    "Searched the web {n} time", "Searched the web {n} times"),
+}
+
+#: 聚合下限：不足此数的连续调用保持逐条展示（单条聚合是净损失——头行
+#: 本来就一行，折成摘要反而丢了参数）。行内 ``_GROUP_MIN`` 与全屏
+#: ``StreamView`` 的折入判定共用这一个数。
+GROUP_MIN = 2
+
+
+def group_summary(names) -> str:
+    """工具名序列 → 一句人读摘要（按族**首次出现序**，计数归并，单复数正确）。
+
+    顺序按实际发生序而非固定表序：先读后搜与先搜后读读法不同，摘要要如实
+    反映。未知工具名跳过（不认识的调用不进组，本不该出现）。空输入返回
+    空串（调用方据此不渲染摘要行）。
+    """
+    order: list = []
+    counts: dict = {}
+    tmpl: dict = {}
+    for name in names:
+        entry = GROUP_PHRASES.get(name)
+        if entry is None:
+            continue
+        bucket, sing, plur = entry
+        if bucket not in counts:
+            counts[bucket] = 0
+            order.append(bucket)
+            tmpl[bucket] = (sing, plur)
+        counts[bucket] += 1
+    phrases = [
+        (tmpl[b][0] if counts[b] == 1 else tmpl[b][1]).format(n=counts[b])
+        for b in order
+    ]
+    if not phrases:
+        return ""
+    # 只有首个短语首字母大写：逗号连读是**一个句子**（"Read 2 files,
+    # ran 1 command"），每段都大写会读成三个标题。
+    return ", ".join(
+        [phrases[0]] + [p[0].lower() + p[1:] for p in phrases[1:]]
+    )
+
+
 def done_line(elapsed: float, verb: Optional[str] = None,
               suffix: str = "") -> Text:
     """回合结束行 ``✻ Cooked for 42s``（单行 Text）。
@@ -195,4 +257,14 @@ if __name__ == "__main__":
     assert _st.no_wrap is True
     assert status_text("bogus").spans[0].style == "yellow"
     print("status_text:", repr(_st.plain))
+    # 聚合摘要：计数归并 + 单复数 + 首现序；未知名跳过；单句只有一个大写
+    assert group_summary(["read_file", "shell"]) == "Read 1 file, ran 1 command"
+    assert group_summary(["read_file", "read_file", "shell", "shell", "shell"]) \
+        == "Read 2 files, ran 3 commands"
+    assert group_summary(["shell", "read_file"]) == "Ran 1 command, read 1 file"
+    assert group_summary(["git_status", "git_log"]) == "Ran 2 git commands"
+    assert group_summary(["bogus_tool"]) == ""
+    assert group_summary([]) == ""
+    assert GROUP_MIN == 2
+    print("group_summary:", group_summary(["read_file", "read_file", "shell"]))
     print("openx/ui/_helpers.py OK ✓")

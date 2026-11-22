@@ -140,6 +140,7 @@ python -m openx.tui            # 离线演示：不起模型、不联网
 |---|---|---|---|
 | `ThinkingBlock` | 折叠 | 点标题栏，或聚焦标题栏后按 Enter | 纯 dim `Text`，**绝不**走 Markdown（围栏与反引号会被重排乱） |
 | `ToolBlock` | 折叠 | 同上 | 结果正文，文本操作**按 diff 着色**：`+` 绿、`-` 红、`@@`/`---`/`+++` dim。有变更预览时（`edit_file` / `write_file`，执行前探测）正文换成 `⎿ +A −D` + 语法高亮 diff，不再回显原始输出——判定来自 `ui/_diff.py`，与行内转录、`openx serve` 的 `diff` 载荷同一份，所以不会出现"一个界面染了色、另一个留白"。标题带状态点（`○` 运行中、`●` 完成、`✕` 出错）与 `名字 (摘要)` |
+| `ToolGroupBlock` | 折叠 | 同上（Ctrl+T 全量切换也包含它） | 连续**已完成且无错**的可聚合调用（只读探查 + shell，白名单 `ui/_helpers.GROUP_PHRASES`）折成的一行摘要，如 `● Ran 4 commands` / `● Read 2 files, searched 1 pattern`。展开是逐条明细：`● 名字 (参数摘要)` 头行 + `⎿` 结果预览（每条 3 行，超出 `… +N lines`）。措辞与行内聚合同源（`group_summary`），两个界面念同一句话 |
 
 `feed()` 追加 token，`freeze(elapsed)` 把标题改成 `● Thought for Ns`。与行内
 实现不同，冻结后的块**仍然可折叠**——widget 还在，重渲即可。
@@ -172,10 +173,19 @@ widget，而且**只由 app 的 30Hz 排空驱动**——与输出 sink 同一�
 | `str` | 追加进当前答案 entry（Rich `Markdown`，数学公式预转换），最多 10 次/秒重渲 |
 | `StreamReasoning(text)` | 首个 token 时 mount 一个 `ThinkingBlock`；首个非推理 chunk 把它冻结成 `● Thought for Ns` |
 | `ToolStartEvent(name, arguments, call_id)` | 一个 `ToolBlock`，标题 = 状态点 + 名字 + 参数摘要 |
-| `ToolResultEvent(name, output, is_error, call_id)` | 对应块翻成完成/出错并显示输出 |
+| `ToolResultEvent(name, output, is_error, call_id)` | 对应块翻成完成/出错并显示输出；可聚合调用随后折入 `ToolGroupBlock` |
 
 工具块会**结束当前答案段**：工具调用之后的文本另起一条 entry，等价于行内的
 text/tool 交替——否则新文本会被拼进旧 Markdown、把工具块埋在中间。
+
+**工具聚合**（`StreamView._maybe_fold`，行内 `_grouped_segments` 的事件驱动
+对位）：连续已完成且无错的可聚合调用折成一个 `ToolGroupBlock` 摘要块——一次
+探查刷十几屏命令块是转录里最大的噪声源。入组条件与行内一致：正文段、写操作、
+错误、孤立结果都隔断 run（推理**不**隔断——行内 reasoning 走独立缓冲，不进
+`_segments`）；单条不聚合（`GROUP_MIN`）；并行调用还有一个在跑就不折。组挂
+在 run 首成员的位置（不是尾插），成员块折起后移除；后续调用完成即折入既有
+组，计数随涨。与行内"固化后 Ctrl+T 失效"不同，widget 树随时可重渲——组
+**永远**可以点开回看明细。
 
 工具结果在 provider 给了 `call_id` 时按 id 精确配对，否则退回"同名首个 running"
 （行内规则）。并行调用同一个工具时因此各自落到对的那一块，这一点行内实现做不到。
@@ -489,7 +499,10 @@ sink 投递、attach/detach，以及 `ask()` 契约（返回提交的文本，�
 `TestToolBlockDiff` 钉住 diff 着色：`edit_file` 结果里 `-` 红 / `+` 绿 / 头行
 dim；探测到预览时正文换成 `⎿ +A −D` + 高亮 diff 且**不重复回显**原始输出；
 失败的操作绝不展示未发生的 diff；其余工具输出不被误着色；`tool_lookup` 抛错
-或缺失时退回无预览路径。
+或缺失时退回无预览路径。`TestToolGrouping` 钉住工具聚合的 widget 形态：连续
+可聚合调用折成一个摘要块、单条不聚合、组随后续完成涨计数、错误/正文/写操作
+隔断 run、推理不隔断、并行成员跑完才折、展开态明细与预览截断、markup 敌意
+参数不炸标题。
 
 `tests/tui/test_dialogs.py` 覆盖迁移后的弹窗：控件形态（两个屏，不给第四种弹窗
 写第三个屏）、fail-closed 取消语义、权限选项次序、审批正文里的 diff 预览、

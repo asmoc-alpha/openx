@@ -22,6 +22,7 @@ Unicode 近似，与行内逐字一致）。
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from rich.markdown import Markdown
@@ -29,15 +30,17 @@ from rich.text import Text
 from textual.widgets import Collapsible, Static
 
 from ..ui._diff import TEXT_OP_TOOLS, colorized_output_lines, text_op_lines
-from ..ui._helpers import fmt_duration
+from ..ui._helpers import fmt_duration, group_summary
 from ..ui._math_text import render_math
 from ..ui._style import (
     ACCENT,
     ACCENT_BOLD,
     DIM,
     ERROR_STYLE,
+    GUTTER,
     MARK_INFO,
     MARK_PENDING,
+    SUCCESS_STYLE,
     USER_BANNER_BG,
     USER_BANNER_TEXT,
     spin_glyph,
@@ -210,18 +213,135 @@ class ToolBlock(Collapsible):
         # 而 ``Group`` 没有 ``.plain``。多行 + spans 一样能着色。
         body.update(Text("\n").join(rows))
 
-    def _make_title(self, status: str) -> str:
+    def _make_title(self, status: str) -> Text:
         # 不能叫 ``_title``：``Collapsible`` 自己持有 ``self._title``
         # （标题栏 widget 引用），同名方法会被它覆盖成控件对象。
+        #
+        # **必须返回 ``Text`` 而非 str**：Textual 把 str 标题当自己的
+        # markup 解析，``summary`` 是模型给的参数（``grep -o '[/]'`` 现实
+        # 中就会来），裸插会让 ``[/]`` 直接 MarkupError 炸掉整块——同行内
+        # ``_tool_renderables`` 对 summary 一律 escape 的纪律。``Text``
+        # 顺带把"名字加粗、摘要 dim"的层次带进标题栏。
         dot = {"running": MARK_PENDING, "done": MARK_INFO, "error": "✕"}
-        head = f"{dot.get(status, MARK_PENDING)} {self.tool_name}"
-        return f"{head} ({self.summary})" if self.summary else head
+        text = Text()
+        text.append(f"{dot.get(status, MARK_PENDING)} ", style={
+            "running": DIM, "done": SUCCESS_STYLE, "error": ERROR_STYLE,
+        }.get(status, DIM))
+        text.append(self.tool_name, style="bold")
+        if self.summary:
+            text.append(f" ({self.summary})", style=DIM)
+        return text
 
     def set_result(self, output: str, *, is_error: bool = False) -> None:
         self._status = "error" if is_error else "done"
         self._output = (output or "").rstrip("\n")
         self.title = self._make_title(self._status)
         self._sync_body()
+
+
+@dataclass
+class GroupRecord:
+    """聚合块里一条成员调用的展示数据（名字 + 参数摘要 + 结果）。
+
+    折入时从 ``ToolFinished`` 事件与已挂块读取——不碰 ``ToolBlock`` 的
+    私有面。``output`` 只做展开态的预览（截断在渲染层），不是审计记录。
+    """
+
+    name: str
+    summary: str = ""
+    output: str = ""
+
+
+class ToolGroupBlock(Collapsible):
+    """连续可聚合调用的折叠摘要块（行内 ``_group_renderables`` 的全屏对位）。
+
+    行内把一段连续的只读探查 / shell 调用折成一行 dim 摘要（"Read 2
+    files, ran 3 commands"），且固化进 scrollback 后不可再展开；全屏的
+    widget 树可以随时重渲，所以这里是一个 **Collapsible**：
+
+    - 标题（默认折叠）= 状态点 + 共享 ``group_summary`` 的那句摘要——
+      措辞与行内同源（``ui/_helpers.GROUP_PHRASES``），两个界面念出来
+      只能是同一句话；
+    - 正文（点开 / Ctrl+T）= 逐条明细：``● 名字 (参数摘要)`` 头行 +
+      ``⎿`` 结果预览（每条 ``PREVIEW_LINES`` 行，超出行数折成
+      ``… +N lines``——同 ``colorized_output_lines`` 的截断语义）。
+
+    成员经 :meth:`absorb` 分批折入（先 2 条起折，后续每完成一条折一条，
+    计数随涨）——运行中的调用绝不入组，它的块还在线上转着。
+    """
+
+    #: 展开态每条成员的结果预览行数（行内 ``_RESULT_MAX_LINES`` 同款）
+    PREVIEW_LINES = 3
+
+    def __init__(self, records: list[GroupRecord], **kwargs) -> None:
+        self._records: list[GroupRecord] = list(records)
+        super().__init__(
+            Static(Text("", style=DIM), classes=BODY_CLASS),
+            title=self._make_title(),
+            collapsed=True,
+            classes="tool-block",
+            **kwargs,
+        )
+
+    @property
+    def records(self) -> list[GroupRecord]:
+        return list(self._records)
+
+    @property
+    def body(self) -> Static:
+        return self.query_one(f".{BODY_CLASS}", Static)
+
+    def _body_or_none(self) -> Optional[Static]:
+        found = list(self.query(f".{BODY_CLASS}"))
+        return found[0] if found else None
+
+    def on_mount(self) -> None:
+        self._sync_body()
+
+    def absorb(self, records: list[GroupRecord]) -> None:
+        """追加一批成员记录并重渲（组已在线、后续调用完成时折入）。"""
+        if not records:
+            return
+        self._records.extend(records)
+        self.title = self._make_title()
+        self._sync_body()
+
+    def _make_title(self) -> Text:
+        # ``Text`` 而非 str：标题含模型给的参数摘要，str 会被 Textual 当
+        # markup 解析（``[/]`` 即炸）——同 ``ToolBlock._make_title`` 纪律。
+        return Text.assemble(
+            (f"{MARK_INFO} ", SUCCESS_STYLE),
+            (group_summary(r.name for r in self._records), DIM),
+        )
+
+    def _sync_body(self) -> None:
+        body = self._body_or_none()
+        if body is None:
+            return
+        rows = self._body_rows()
+        body.update(Text("\n").join(rows) if rows else Text(""))
+
+    def _body_rows(self) -> list[Text]:
+        """展开态明细行：每条成员 = 头行 + ⎿ 结果预览（截断）。"""
+        rows: list[Text] = []
+        for i, rec in enumerate(self._records):
+            if i:
+                rows.append(Text(""))  # 成员间空行，与逐条块同距
+            head = Text()
+            head.append(f"{MARK_INFO} ", style=SUCCESS_STYLE)
+            head.append(rec.name, style="bold")
+            if rec.summary:
+                head.append(f" ({rec.summary})", style=DIM)
+            rows.append(head)
+            output = (rec.output or "").rstrip("\n")
+            if not output:
+                rows.append(Text(f"  {GUTTER}  (No output)", style=DIM))
+                continue
+            for j, ln in enumerate(colorized_output_lines(
+                    output, limit=self.PREVIEW_LINES)):
+                prefix = f"  {GUTTER}  " if j == 0 else "     "
+                rows.append(Text.assemble((prefix, DIM), ln))
+        return rows
 
 
 class UserMessage(Static):
@@ -314,9 +434,11 @@ class StatusLine(Static):
 
 __all__ = [
     "THINKING_STYLE",
+    "GroupRecord",
     "StatusLine",
     "ThinkingBlock",
     "ToolBlock",
+    "ToolGroupBlock",
     "UserMessage",
     "markdown_answer",
 ]

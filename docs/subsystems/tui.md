@@ -157,6 +157,7 @@ most cursor arithmetic on:
 |---|---|---|---|
 | `ThinkingBlock` | collapsed | click the title bar, or focus it and press Enter | plain dim `Text` — **never** Markdown (fences and backticks get reflowed) |
 | `ToolBlock` | collapsed | same | result text, **diff-colored** for text operations: `+` green, `-` red, `@@`/`---`/`+++` dim. With a change preview (`edit_file` / `write_file`, probed before execution) the body becomes `⎿ +A −D` plus a syntax-highlighted diff instead of the raw output — the same decision `ui/_diff.py` makes for the inline transcript and for `openx serve`'s `diff` payload, so no surface can color a line the others leave white. The title carries the state dot (`○` running, `●` done, `✕` error) plus `name (summary)` |
+| `ToolGroupBlock` | collapsed | same (Ctrl+T's global toggle includes it) | one summary line folding a run of **completed, successful, groupable** calls (read-only probing + shell; allowlist `ui/_helpers.GROUP_PHRASES`), e.g. `● Ran 4 commands` / `● Read 2 files, searched 1 pattern`. Expanded, it lists the members: an `● name (argument summary)` head line plus a `⎿` result preview (3 lines each, overflow as `… +N lines`). The phrasing comes from the same `group_summary` the inline fold uses — both surfaces say the same sentence |
 
 `feed()` appends tokens, `freeze(elapsed)` rewrites the title to `● Thought for
 Ns`. Unlike the inline implementation, a frozen block **stays foldable** — the
@@ -197,11 +198,24 @@ the same single-consumer rule as the output sink.
 | `str` | appended to the current answer entry as Rich `Markdown` (math pre-rendered), re-rendered at most 10×/s |
 | `StreamReasoning(text)` | a `ThinkingBlock`, mounted on the first token; frozen to `● Thought for Ns` by the first non-reasoning chunk |
 | `ToolStartEvent(name, arguments, call_id)` | a `ToolBlock`, title = state dot + name + argument summary |
-| `ToolResultEvent(name, output, is_error, call_id)` | the matching block flips to done/error and shows the output |
+| `ToolResultEvent(name, output, is_error, call_id)` | the matching block flips to done/error and shows the output; groupable calls then fold into a `ToolGroupBlock` |
 
 A tool block **closes the current answer segment**: text after a tool call starts
 a new entry, mirroring the inline text/tool alternation — otherwise new text would
 be spliced into the old Markdown around the block.
+
+**Tool grouping** (`StreamView._maybe_fold`, the event-driven counterpart of the
+inline `_grouped_segments`): a run of completed, successful, groupable calls folds
+into one `ToolGroupBlock` summary — a probing spree spraying a dozen command blocks
+across the transcript is its largest noise source. The membership rules match the
+inline ones: a text segment, a write, an error, or an orphan result breaks the run
+(reasoning does **not** — inline reasoning goes to a separate buffer, never into
+`_segments`); a single call stays individual (`GROUP_MIN`); while any parallel
+member is still running nothing folds. The group mounts at the run's first member
+(not appended at the tail) and the member blocks are removed; later completions
+fold into the existing group and the count grows. Unlike the inline fold, which
+freezes with the scrollback and loses Ctrl+T, the widget tree can always re-render
+— a group **stays clickable** to review the details.
 
 Tool results pair by `call_id` when the provider supplies one, falling back to
 "first running block with that name" (the inline rule). Parallel calls to the same
@@ -615,7 +629,12 @@ parallel same-name pairing by `call_id`, orphan results not being dropped,
 red / `+` green / headers dim, a probed preview replaces the raw output with
 `⎿ +A −D` plus a highlighted diff (no duplicate echo), a failed operation never
 shows the unapplied preview, other tools keep their output uncolored, and a
-failing or absent `tool_lookup` degrades to the plain path.
+failing or absent `tool_lookup` degrades to the plain path. `TestToolGrouping`
+pins the tool-grouping widget shapes: consecutive groupable calls fold into one
+summary block, a single call stays individual, an existing group grows as later
+calls complete, errors / text / writes break the run, reasoning does not,
+parallel members wait until all finish, the expanded body lists members with
+truncated previews, and markup-hostile arguments do not blow up the title.
 
 `tests/tui/test_dialogs.py` covers the migrated dialogs: widget shape (two
 screens, no third for a fourth question), fail-closed cancellation, the

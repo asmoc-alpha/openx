@@ -4,6 +4,35 @@ All notable changes to OpenX. One `## <version> — <title>` section per release
 newest first; parsed at runtime by `openx/changelog.py` into the startup panel
 and `/release-notes`.
 
+## 0.1.39 — The full-screen transcript folds command sprees
+
+- **Consecutive completed tool calls now fold into a one-line summary in the default
+  TUI** (`● Ran 4 commands`, `● Read 2 files, searched 1 pattern`), the way the inline
+  transcript has folded them since its own grouping landed. Until now the full-screen
+  interface mounted one `ToolBlock` per call, so an agentic run that shells out a dozen
+  times painted a dozen near-identical collapsibles — the transcript's loudest noise source.
+  Membership follows the inline rules exactly: only completed, successful, groupable calls
+  (read-only probing plus `shell`; the allowlist is `ui/_helpers.GROUP_PHRASES`); a text
+  segment, a write, an error or an orphan result breaks the run; a single call stays
+  individual; parallel members fold only once all finish. The summary block mounts at the
+  run's first member and later completions fold into it, so the count grows in place.
+- **The fold is a `Collapsible`, not a frozen line.** The inline fold lives in scrollback,
+  where printed lines cannot be rewritten, so Ctrl+T stops working once the group commits.
+  The widget tree re-renders freely: a group stays clickable (Enter on the title bar, or
+  Ctrl+T's global toggle) forever, and the expanded body lists every member —
+  `● name (argument summary)` head line plus a `⎿` result preview, three lines each with
+  `… +N lines` overflow.
+- **The grouping table and the summary phrasing moved to `ui/_helpers.py`**
+  (`GROUP_PHRASES` / `GROUP_MIN` / `group_summary`), next to the other cross-surface
+  helpers. `services/streaming.py` keeps private aliases and now calls the shared function:
+  which calls may fold and what the folded line says have one answer for both surfaces.
+- **Fixed a latent crash in TUI block titles:** Textual parses `str` titles as its own
+  markup, and tool summaries are model-authored arguments — a command like
+  `grep -o '[/]' x` raised `MarkupError` and took the whole block (and the turn's render)
+  down. `ToolBlock._make_title` and the new group title build a rich `Text` instead, which
+  also brings the bold-name / dim-summary hierarchy into the title bar. Inline rendering
+  had escaped its summaries all along; the two surfaces now share that discipline.
+
 ## 0.1.38 — The full-screen surface draws the inline box
 
 - **The full-screen TUI now lays out what the inline surface prints, instead of

@@ -470,11 +470,20 @@ class OpenXTui(App[None]):
             self._scroll_to_end()
         return entry
 
-    def write_widget(self, widget: Any) -> None:
-        """挂载一个 widget（块类：ThinkingBlock / ToolBlock …）。"""
+    def write_widget(self, widget: Any, before: Any = None) -> None:
+        """挂载一个 widget（块类：ThinkingBlock / ToolBlock …）。
+
+        ``before``：把 widget 插到某个已挂子节点**之前**而非末尾——工具
+        聚合块（``ToolGroupBlock``）要落在被折起那串块的首块位置上，尾插
+        会把摘要挪到其后所有内容之下。挂载与被折块的移除发生在同一个
+        消息处理里，一次 layout 生效，中间不闪。
+        """
         if self._tui_closed:
             return
-        self._transcript.mount(widget)
+        if before is not None:
+            self._transcript.mount(widget, before=before)
+        else:
+            self._transcript.mount(widget)
         self._scroll_to_end()
 
     def print_sent_message(self, text: str) -> None:
