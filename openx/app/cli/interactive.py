@@ -198,7 +198,7 @@ def _clear_interrupt(agent: Any) -> None:
             pass
 
 
-def _make_display(agent: OpenXAgent, console: Console):
+def _make_display(agent: OpenXAgent, console: Console, request: str = ""):
     """流式显示后端的选择：全屏 TUI（``--tui``）或行内 ``Live``。
 
     两者**接口同面**（``start/feed/done/cancel/pause/resume*pause_capture/
@@ -208,6 +208,10 @@ def _make_display(agent: OpenXAgent, console: Console):
     行内实现的判据是 ``console._tui``：``attach_tui`` 期间非 None（见
     ``ui/console.py``）；未挂载（默认 REPL / 测试替身）时该属性可能不存在，
     故用 ``getattr`` 兜底。
+
+    ``request``：本轮用户请求原文，两个界面都拿它当 **Plan 头行的计划标题**
+    （``ui/_deck.plan_queue`` 的 ``goal``）——计划是为一件事做的，面板顶着的
+    就该是那件事。
     """
     app = getattr(console, "_tui", None)
     common = dict(
@@ -220,6 +224,7 @@ def _make_display(agent: OpenXAgent, console: Console):
         # 展示层：文本操作块经此对工具调只读 preview_diff（执行前）取变更
         # 前后内容 → 转录内联多语言高亮 diff + create/update/delete 分类
         tool_lookup=lambda name: agent.tools.get(name),
+        request=request,
     )
     if app is not None:
         from ...tui.stream import TuiStream
@@ -289,7 +294,7 @@ async def _stream_response(
             )
             return
 
-        display = _make_display(agent, console)
+        display = _make_display(agent, console, request=user_input)
         display.start()
         # Bug 10: during streaming the InputCapture thread owns stdin
         # (cbreak). A permission prompt raised from inside stream_run needs

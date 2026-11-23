@@ -9,7 +9,10 @@
   按 max_lines 截断 + "… +N more lines" 提示；
 - 流式接线：``StreamingService(tool_lookup=...)`` 在 ToolStart 时经工具
   ``preview_diff`` 取变更前后内容 → 头行带 create/update/delete 标记、
-  体部为多语言高亮 diff；无 ``tool_lookup`` → 回退既有结果渲染（零变化）。
+  体部为多语言高亮 diff；无 ``tool_lookup`` → 回退既有结果渲染（零变化）；
+- 默认展开：文本操作的 diff 默认展示 ``DIFF_DEFAULT_LINES``（40）行，
+  Ctrl+T 才是"全展开"（200 行硬上限）——diff 是用户要看的东西，不该
+  先折起来再让人按一次键。
 
 风格：pytest-asyncio auto、手写 fake、禁 unittest.mock。
 
@@ -28,6 +31,7 @@ from openx.agent import ToolResultEvent, ToolStartEvent
 from openx.services.streaming import StreamingService
 from openx.tools.file_tools import EditFileTool, WriteFileTool
 from openx.ui._diff import (
+    DIFF_DEFAULT_LINES,
     classify_text_op,
     colorized_output_lines,
     detect_lexer,
@@ -353,3 +357,37 @@ class TestStreamingTextOp:
         text = _text(svc._tool_renderables(record))
         assert "permission denied" in text  # 错误可见
         assert "create" not in text         # 未发生的变更不打标
+
+    async def test_wide_diff_is_expanded_by_default(self, tmp_path):
+        """宽 diff：**默认**就展示到 DIFF_DEFAULT_LINES 行，不必先按 Ctrl+T。
+
+        第 40 行可见、第 41 行不可见，尾行给"还能再展开"，且热键字样仍只在
+        易变期（``hints=True``）出现——固化进 scrollback 的行改不动。
+        """
+        old = "\n".join(f"o{i}" for i in range(60)) + "\n"
+        new = "\n".join(f"n{i}" for i in range(60)) + "\n"
+        tools = {"write_file": WriteFileTool(str(tmp_path))}
+        svc = _service(tools)
+        target = tmp_path / "big.py"
+        target.write_text(old)
+        svc.feed(ToolStartEvent(
+            name="write_file",
+            arguments=json.dumps({"file_path": str(target), "content": new})))
+        svc.feed(ToolResultEvent(name="write_file", output="Wrote 60 lines"))
+        record = svc._segments[0][1]
+        assert record.diff is not None
+
+        assert DIFF_DEFAULT_LINES == 40
+        rows = svc._tool_renderables(record, hints=True)
+        body = _text(rows)
+        # 头行 + 统计行 + DIFF_DEFAULT_LINES 行 diff + "… +N more lines"
+        assert len(rows) == 2 + DIFF_DEFAULT_LINES + 1, len(rows)
+        # 前 40 行 = hunk 头 + 39 条删除行；第 40 条删除行起被折
+        assert "- o38" in body and "- o39" not in body
+        assert "… +" in rows[-1].plain and "(ctrl+t to expand)" in rows[-1].plain
+
+        # Ctrl+T = 再展开（200 行硬上限内全出）
+        svc._tools_expanded = True
+        expanded = svc._tool_renderables(record, hints=True)
+        assert "- o39" in _text(expanded)
+        assert "(diff · ctrl+t to collapse)" in expanded[-1].plain

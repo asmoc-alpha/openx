@@ -4,7 +4,8 @@
 ``_tools_expanded`` + Ctrl+R / Ctrl+T + 未固化窗口），因为 scrollback 里的
 行不可重写。全屏实现里这件事由 :class:`textual.widgets.Collapsible` 承担：
 
-- **默认折叠** = ``collapsed=True``；
+- **默认折叠** = ``collapsed=True``（``ToolBlock`` 对**带变更预览的文本操作**
+  例外：默认展开，见其类 docstring）；
 - **点击展开** = 标题栏的 ``CollapsibleTitle`` 自带 ``_on_click`` → post
   ``Toggle``（Textual 8.2.8 实测，见 ``tests/tui/test_spike.py``）；
 - **键盘** = 标题栏聚焦后 Enter（``CollapsibleTitle.BINDINGS`` 自带），
@@ -29,7 +30,12 @@ from rich.markdown import Markdown
 from rich.text import Text
 from textual.widgets import Collapsible, Static
 
-from ..ui._diff import TEXT_OP_TOOLS, colorized_output_lines, text_op_lines
+from ..ui._diff import (
+    DIFF_DEFAULT_LINES,
+    TEXT_OP_TOOLS,
+    colorized_output_lines,
+    text_op_lines,
+)
 from ..ui._helpers import fmt_duration, group_summary
 from ..ui._math_text import render_math
 from ..ui._style import (
@@ -131,10 +137,20 @@ class ToolBlock(Collapsible):
     """工具调用块：标题 = 状态点 + 名字(+摘要)，体 = 结果正文。
 
     状态语义沿用行内实现的三态：running（dim）/ done（绿）/ error（红）。
-    结果正文默认折叠——长输出（测试日志、grep 结果）在行内实现里靠"折叠 3
-    行 + ctrl+t"省屏，这里由 Collapsible 直接承载。
 
-    **正文分三层着色**（语义判定来自 ``ui/_diff.py``，与行内同一份）：
+    **默认态按内容分两种**（别处不再各判一次，构造期一次决议）：
+
+    - **普通工具**：默认折叠。长输出（测试日志、grep 结果）在行内实现里靠
+      "折叠 3 行 + ctrl+t"省屏，这里由 Collapsible 直接承载。
+    - **文本操作**（带变更预览 ``diff`` 的 ``edit_file`` / ``write_file``）：
+      **默认展开**。变更本身就是用户要看的东西——先折叠成一行标题、再让人
+      按一次键才看得见改了哪几行，是把"看 diff"当成额外操作。行内转录对位
+      地默认展开 :data:`~openx.ui._diff.DIFF_DEFAULT_LINES` 行（同一个数）。
+    - 显式传 ``collapsed=`` 时以调用方为准；``ToolGroupBlock`` 自己钉死折叠。
+    - **出错不自动收起**：已展开的块突然折起来会把失败原因藏掉（失败时正文
+      整段红，那个 diff 反而不展示——预览是执行前探测的，见 ``_body_rows``）。
+
+    结果正文分三层着色（语义判定来自 ``ui/_diff.py``，与行内同一份）：
 
     1. 文本操作且有变更预览（``diff`` 三元组）→ ``⎿ +A −D`` 统计行 + 按扩展名
        做语言高亮的 diff（绿增/红删/头行 dim），**不再回显原始输出**——否则
@@ -147,11 +163,13 @@ class ToolBlock(Collapsible):
 
     #: 正文最多展开多少行（超出折成一行 dim 提示）。行内折叠是 3 行 + ctrl+t；
     #: 这里整块可折叠，正文可以给得更宽，但仍要挡住"工具吐了 5000 行"。
-    MAX_BODY_LINES = 40
+    #: 与 diff 默认额度同值同源（``DIFF_DEFAULT_LINES``）：同一个变更在行内与
+    #: 全屏默认能看多少行只能有一个答案。
+    MAX_BODY_LINES = DIFF_DEFAULT_LINES
 
     def __init__(self, name: str, summary: str = "", *,
                  diff: Optional[tuple[str, str, str]] = None,
-                 collapsed: bool = True, **kwargs) -> None:
+                 collapsed: Optional[bool] = None, **kwargs) -> None:
         # 注意：不能叫 ``self.name``——``Widget.name`` 是 Textual 的
         # reactive，在 super().__init__() 之前赋值会炸、之后赋值会覆盖
         # 控件自身的名字语义。工具名单独放 ``tool_name``。
@@ -160,6 +178,10 @@ class ToolBlock(Collapsible):
         #: 变更预览 ``(path, old, new)``；None = 非文本操作 / 探测失败
         self.diff = diff
         self._output = ""
+        # 默认态在构造期一次决议（见类 docstring）：有变更预览 = 文本操作
+        # = 默认展开；显式 collapsed= 优先。
+        if collapsed is None:
+            collapsed = diff is None
         super().__init__(
             Static(Text("  running…", style=DIM), classes=BODY_CLASS),
             title=self._make_title("running"),
@@ -175,7 +197,11 @@ class ToolBlock(Collapsible):
 
     @property
     def is_text_op(self) -> bool:
-        """有变更预览的文本操作——正文按 diff 渲染。"""
+        """有变更预览的文本操作——**完成且未出错**时正文按 diff 渲染。
+
+        注意 running 记录也可能 ``is_text_op`` 为真（预览在 ToolStart 就探到
+        了），但正文不渲染它——见 :meth:`_body_rows` 的 running 分支。
+        """
         return self.diff is not None and self._status != "error"
 
     @property
@@ -190,7 +216,16 @@ class ToolBlock(Collapsible):
         self._sync_body()
 
     def _body_rows(self) -> list[Text]:
-        """正文行（``Text`` 列表）——分三层，见类 docstring。"""
+        """正文行（``Text`` 列表）——分三层，见类 docstring。
+
+        running 分支在**最前**：变更预览是 ToolStart（执行**前**）探测的，
+        此刻变更还没发生。行内 ``_tool_renderables`` 对 running 记录同样早
+        返回（只出 ``⎿ Running…`` 行、不出 diff）——默认展开后这条纪律更不
+        能松：把"尚未发生的变更"摆在屏上，与失败后"绝不展示未发生的 diff"
+        是同一条纪律的两面。结果到达（``set_result``）才换成真 diff。
+        """
+        if self._status == "running":
+            return [Text("  running…", style=DIM)]
         if self._status == "error":
             text = self._output or "(no output)"
             return [Text(text, style=ERROR_STYLE)]
@@ -233,6 +268,11 @@ class ToolBlock(Collapsible):
         return text
 
     def set_result(self, output: str, *, is_error: bool = False) -> None:
+        """落结果：改状态点 + 正文。
+
+        **不碰 ``collapsed``**：默认展开的文本操作块在失败时也不自动收起——
+        折起来会把失败原因藏掉，"展开/折叠"是用户的决定而不是失败的结果。
+        """
         self._status = "error" if is_error else "done"
         self._output = (output or "").rstrip("\n")
         self.title = self._make_title(self._status)
@@ -388,19 +428,25 @@ class UserMessage(Static):
 class StatusLine(Static):
     """一行状态（转帧 + 标签 + 耗时），对应行内实现的 spinner 行。
 
-    两个承重点：
+    三个承重点：
 
     1. **转帧取绝对时钟**（``ui/_style.spin_glyph``）：状态行、Plan 面板的
        进行中项、Agents 面板的运行中子代理在同一屏上，各自算相位就会看到
        三根不同步的转针。
     2. **空闲即隐藏**（``display = False``）：空白的一行不该占掉视口——
        行内那边 spinner 门与 deck 门同为 ``not _done``，同一个意思。
+    3. **可折叠**（``set_collapsed``）：Plan 面板在场时状态并进 Plan 头行的
+       括号里（同一件事说两遍 + 白占一行，用户界面需求），本控件让位——
+       但 ``_label`` / ``_t0`` **继续维护**：那一行括号里的文字与计时就是
+       从这里读的（``busy_state``），折叠不是"没有状态"，只是"换个地方讲"。
     """
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(Text(""), **kwargs)
         self._label: Optional[str] = None
         self._t0: float = 0.0
+        #: 让位于 Plan 头行（True → 永不显示，也不白跑转帧）
+        self._collapsed = False
         self.display = False   # 出厂即隐藏：空闲时连 1 行都不占
 
     def set_busy(self, label: Optional[str], *, started_at: float = 0.0) -> None:
@@ -410,17 +456,45 @@ class StatusLine(Static):
             self.update(Text(""))
             self.display = False
             return
-        self.display = True
+        self.display = not self._collapsed
         self._render_frame()
+
+    def set_collapsed(self, collapsed: bool) -> bool:
+        """让位/复位（Plan 头行是否已承载同一段状态）。返回**是否变化**。
+
+        折叠期间 ``_label`` / ``_t0`` 照常更新：耗时要接着走，展开（计划
+        消失、回合结束）时不能从一个错的起点重新计时。
+        """
+        if collapsed == self._collapsed:
+            return False
+        self._collapsed = collapsed
+        if collapsed:
+            self.display = False
+        elif self._label:
+            self.display = True
+            self._render_frame()
+        return True
+
+    @property
+    def busy_state(self) -> Optional[tuple[str, float]]:
+        """``(标签, 已耗时)``；空闲 → ``None``。
+
+        供 Plan 头行的括号段复用（``ui/_deck.status_paren``）——同一份状态、
+        同一个起点，两处（独立成行 / 并进头行）说的是同一句话。
+        """
+        if not self._label:
+            return None
+        elapsed = max(0.0, time.monotonic() - self._t0) if self._t0 else 0.0
+        return self._label, elapsed
 
     def _render_frame(self) -> None:
         """与行内 ``StreamingService._spinner_text`` 逐字同款的行文本。"""
-        if not self._label:
+        if not self._label or self._collapsed:
             return
-        elapsed = max(0.0, time.monotonic() - self._t0) if self._t0 else 0.0
+        label, elapsed = self.busy_state
         text = Text()
         text.append(f"  {spin_glyph()} ", style=ACCENT)
-        text.append(self._label)
+        text.append(label)
         # "esc to interrupt" 常驻：思考与输出阶段都可打断，能力必须可见
         # （行内 v0.4.1 的定稿理由，两个界面同一句话）。
         text.append(f"  ({fmt_duration(elapsed)})  ·  esc to interrupt",

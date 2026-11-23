@@ -39,26 +39,38 @@ python -m openx.tui            # offline demo: no model, no network
 │  ▸ ● grep (pattern=…)                                   │
 │  answer (Rich Markdown, math pre-rendered)              │
 ├─────────────────────────────────────────────────────────┤
-│   Plan 1/3                                  ← #plan-deck│  plan + queue
-│     ✓ read the streaming layer                          │
-│     ✻ wire the decks                                    │
+│   Plan wire the decks 1/3  (✻ Answering…)   ← #plan-deck│  plan + queue
+│     ✓ read the streaming layer                          │  + the turn's state
+│     ✻ wire the decks                                    │   in the parens
 │   Queue (1)                                             │
 │     ▸ also update the docs                              │
-├─────────────────────────────────────────────────────────┤
-│  ✻ Thinking…  (3.4s)  ·  esc to interrupt               │  status line
 ├─────────────────────────────────────────────────────────┤
 │─────────────────────────────────────────────────────────│  ← #prompt-row top
 │  ❯ Ask OpenX…   (/ pops the slash-command menu)         │     #prompt-glyph + PromptEditor
 │─────────────────────────────────────────────────────────│  ← #prompt-row bottom
 │    auto  ·  1.2k in  ·  3.0k out                        │  ← #prompt-status
 ├─────────────────────────────────────────────────────────┤
-│   Agents (2) · ^O switch                  ← #agents-deck│  agents + plugins
-│  ❯1 explore streaming · 3 tools · 4s                    │
+│   Agents (2) · ^O or click to switch      ← #agents-deck│  agents + plugins
+│  ❯ main · wiring the decks                              │
+│    ✢ explore streaming · 3 tools · 4s                   │
 │        ⎿  read_file(services/streaming.py)              │
-│   2 ✓ review docs · 5 tools · 9s                        │
-│   0 main · main answer                                  │
+│    ✓ review docs · 5 tools · 9s                         │
 │  (^_^) demo-pet · frame 12                              │
 └─────────────────────────────────────────────────────────┘
+
+**The state line lives in the plan header.** While a Plan panel is on screen the
+turn's state is written into the header's parenthesis —
+`Plan <request> 1/3 (✻ Answering… 3.4s · esc to interrupt)`; the `#spinner` row
+that used to sit between the deck and the input box folds away (`display: none`,
+which takes its CSS `margin` with it). Both statements are about the same thing —
+which turn is running and how far along — so printing them in two rows meant two
+places that could disagree, plus a row of viewport. The row is not *lost*: with
+no plan to carry it (only a queue, or no deck at all) `StatusLine` comes back, and
+the inline side's `_build_renderable` subtracts `_SPINNER_ROWS` from its static
+reserve while merged so the freed row goes to the transcript instead. The diagram
+abbreviates the parenthesis to `(✻ Answering…)` for width; on screen it is always
+the full `(✻ <label> <elapsed> · esc to interrupt)`, and the request title is the
+only part that ever gets clipped (see `ui/_deck.py`).
 
 No footer: `Ctrl+Q` / `Ctrl+R` / `Ctrl+T` still work but are never displayed
 on screen (the input placeholder and the dialogs' hint lines carry the hints).
@@ -68,7 +80,7 @@ the screen's other `1fr` child, so the two never compete for height):
 
 ```
 ┌ detail ──────────────────────────────── VerticalScroll ─┐
-│  Agent 1: explore streaming · ✻ running · 3 tools · 4s  │  ← #detail-head
+│  explore streaming · ✻ running · 3 tools · 4s           │  ← #detail-head
 │  ● read_file (services/streaming.py)                    │  ← #detail-body
 │    ⎿ 1 2200 lines / watermark                           │
 │    正在核对 deck 预算与视口裁剪…                          │
@@ -156,8 +168,24 @@ most cursor arithmetic on:
 | Block | Default | Toggle | Content |
 |---|---|---|---|
 | `ThinkingBlock` | collapsed | click the title bar, or focus it and press Enter | plain dim `Text` — **never** Markdown (fences and backticks get reflowed) |
-| `ToolBlock` | collapsed | same | result text, **diff-colored** for text operations: `+` green, `-` red, `@@`/`---`/`+++` dim. With a change preview (`edit_file` / `write_file`, probed before execution) the body becomes `⎿ +A −D` plus a syntax-highlighted diff instead of the raw output — the same decision `ui/_diff.py` makes for the inline transcript and for `openx serve`'s `diff` payload, so no surface can color a line the others leave white. The title carries the state dot (`○` running, `●` done, `✕` error) plus `name (summary)` |
+| `ToolBlock` | **expanded when it carries a change preview** (`edit_file` / `write_file`), collapsed otherwise | same | result text, **diff-colored** for text operations: `+` green, `-` red, `@@`/`---`/`+++` dim. With a change preview (probed before execution) the body becomes `⎿ +A −D` plus a syntax-highlighted diff instead of the raw output — the same decision `ui/_diff.py` makes for the inline transcript and for `openx serve`'s `diff` payload, so no surface can color a line the others leave white. The title carries the state dot (`○` running, `●` done, `✕` error) plus `name (summary)` |
 | `ToolGroupBlock` | collapsed | same (Ctrl+T's global toggle includes it) | one summary line folding a run of **completed, successful, groupable** calls (read-only probing + shell; allowlist `ui/_helpers.GROUP_PHRASES`), e.g. `● Ran 4 commands` / `● Read 2 files, searched 1 pattern`. Expanded, it lists the members: an `● name (argument summary)` head line plus a `⎿` result preview (3 lines each, overflow as `… +N lines`). The phrasing comes from the same `group_summary` the inline fold uses — both surfaces say the same sentence |
+
+**Content changes open by default.** A diff is the thing you came to read; folding
+it behind a title line means the change costs a keystroke to see. The default is
+decided once, in `ToolBlock.__init__` (`diff is None` → collapsed), so callers
+never re-derive it, and `collapsed=` still wins when passed explicitly. The body
+is capped at `MAX_BODY_LINES` = `ui/_diff.DIFF_DEFAULT_LINES` (40) — the *same*
+number the inline transcript uses, because how much of a change is visible by
+default must not depend on the surface. Ctrl+T still means "everything"
+(`streaming.py::_EXPAND_HARD_CAP` = 200 inline; the widget tree just folds what
+it wants). Two disciplines ride along: while a call is **running** the body shows
+`running…`, never the preview diff (that change has not happened yet — same rule
+as "a failed operation never shows the unapplied diff"), and a failed text
+operation **keeps its expanded state** (folding it would hide the reason it
+failed). Because the body grows up to 41 rows when the result lands,
+`StreamView` calls `app.follow_tail()` after `set_result` — follow only if the
+user was already at the bottom.
 
 `feed()` appends tokens, `freeze(elapsed)` rewrites the title to `● Thought for
 Ns`. Unlike the inline implementation, a frozen block **stays foldable** — the
@@ -220,6 +248,17 @@ freezes with the scrollback and loses Ctrl+T, the widget tree can always re-rend
 Tool results pair by `call_id` when the provider supplies one, falling back to
 "first running block with that name" (the inline rule). Parallel calls to the same
 tool therefore land in the right block, which the inline implementation cannot do.
+
+**Text operations are expanded on both surfaces** (`ToolBlock` default state above;
+inline `StreamingService._text_op_body`): the inline transcript shows
+`ui/_diff.DIFF_DEFAULT_LINES` (40) diff rows without any keystroke, and Ctrl+T
+takes it to `_EXPAND_HARD_CAP` (200) — so on the diff path the hotkey means "show
+even more", not "fold/unfold". The reason 40 is also the full-screen body cap, and
+not "everything": the inline scrollback is append-only, so lines committed expanded
+can never be folded back, and 200 rows by default would permanently flood the
+transcript for one large refactor. The `… +N more lines (ctrl+t to expand)` tail
+keeps the existing lifecycle rule — the hint only appears while the block is still
+volatile, because a committed line cannot be rewritten.
 
 Interrupting: `Esc` is an app binding (priority, so it works while typing). It
 calls `TuiStream.interrupt`, which is the inline `_interrupt` semantics point for
@@ -316,7 +355,9 @@ and keeps the conservative contract: empty input means unanswered, `Esc` means
 The four status panels the inline implementation renders inside its `Live` region
 — **Plan** (the agent's to-do list), **Queue** (messages typed during a turn),
 **Agents** (the subagent fleet) and **plugin `ui.panel` slots** — became widgets:
-`#plan-deck` above the status line, `#agents-deck` below the input line. Nothing
+`#plan-deck` above the status line (with a plan on screen the state line yields, so
+it sits directly on the input frame's gap), `#agents-deck` below the input line.
+Nothing
 about the *data* moved: `TuiStream.start()` hands the same three providers the
 inline service gets from `_make_display` to `app.attach_decks`, and the app
 renders them on a 5 Hz timer (the same cadence as the inline `Live`).
@@ -331,6 +372,23 @@ or below the frame); `StreamingService._deck_renderable` and friends are now thi
 wrappers around the same functions, so "the panels look the same in both
 interfaces" is a property of the code rather than a maintenance promise. The
 spinner glyph moved to `ui/_style.py` for the same reason.
+
+**Agents is a picker, not a list.** The leading entry is the main agent and its
+label is *what the main agent is doing right now* — the `activeForm` of the plan's
+in-progress item (`ui/_deck.current_task_label`, the same verdict the Plan row
+makes, so the two panels never tell two different stories); with nothing in
+progress it falls back to `main answer`. Every other row is one subagent's task
+name. There are **no numbers**: rows are marked `❯ ` or `  ` (both two cells), so
+the marker never looks like an index and nothing invites the reader to count.
+`marked` is a **position** (`0` = main, `i` = the i-th subagent), not
+`view["id"]` — ids are `FleetMonitor` registration counters that `reset()` does
+not rewind, while the app's focus, the inline `_focus` and `_sync_detail`'s
+`snap[focus - 1]` are all positional. Those rows are also **clickable** on the
+full-screen surface: `fleet_panel` returns the rows *and* a `{row: target}` map
+(the row arithmetic exists once), `DeckView` turns a click into
+`RowClicked(deck, target)`, and the app assigns `_fleet_focus` — exactly the
+`Ctrl+O` outcome, without the keystroke. Plugin panel rows carry no target and
+clicks on them do nothing.
 
 **Budget.** The inline side subtracts from the viewport because its `Live` region
 is an absolute row count. The full-screen side takes the smaller of
@@ -354,8 +412,8 @@ turn ends — a side effect of the `Live` region, not a requirement. Here:
 **Geometry is explicit.** `DeckView` writes `styles.height = len(rows)` instead of
 trusting auto-height (deck rows are `no_wrap`, so one row is one line), hides
 itself via `display: none` when empty — which also drops its margin, exactly
-equivalent to the inline rule that the `_DECK_SPINNER_GAP` row only exists while
-the deck does — and never adds or removes children at runtime (the `SlashMenu` lesson:
+equivalent to the inline rule that the `_DECK_GAP` row only exists while the
+deck does — and never adds or removes children at runtime (the `SlashMenu` lesson:
 a container that briefly renders an empty visual crashes `render_strips`). When a
 deck changes height the app re-pins the transcript to the bottom, so growth does
 not silently stop the follow-scroll.
@@ -423,21 +481,24 @@ agent actually did`. The *verdict* is `agent.todos_stale`'s job, not the console
 
 ### Agent detail view
 
-`Ctrl+O` cycles the viewing target (`Alt+0…9` jumps): target `0` is the main
-answer, `1..N` is a subagent. Picking one hides `#transcript` and shows `#detail`
-in its place — the inline surface's "body slot switches to that subagent", with
-the input line and both decks left alone so you can still queue a follow-up
-while reading.
+`Ctrl+O` cycles the viewing target (`Alt+0…9` jumps, and clicking the matching
+**Agents row** does the same): target `0` is the main answer, `1..N` is a
+subagent. Picking one hides `#transcript` and shows `#detail` in its place — the
+inline surface's "body slot switches to that subagent", with the input line and
+both decks left alone so you can still queue a follow-up while reading. The
+detail header names the subagent by its task (`explore streaming · running · 3
+tools · 4s`), with no number in front either.
 
 **Why not `↓` and `Enter`?** The inline deck uses `↓` to select and `Enter` to
 confirm, which works there only because the inline input line stops taking edits
 while a turn streams. Here the input line is always editable and `↑`/`↓` already
 mean "recall history / move the caret" (`tests/tui/test_input.py` pins both), so
-the keys are `Ctrl+O` (cycle) and `Alt+0…9` (jump). The Agents header says
-`· ^O switch` — the shared renderer takes the hint text as a parameter
-(`fleet_lines(hints=…)` accepts `True` / `False` / a string) because a header
-must never advertise keys that do nothing, and "nothing" is not the only
-alternative to the inline wording.
+the keys are `Ctrl+O` (cycle) and `Alt+0…9` (jump) — and, since pointing at a row
+is unambiguous, the mouse. The Agents header says `· ^O or click to switch`: the
+shared renderer takes the hint text as a parameter (`fleet_panel(hints=…)`
+accepts `True` / `False` / a string) because a header must never advertise
+actions that do nothing, and "nothing" is not the only alternative to the inline
+wording.
 
 **Header and body are two `Static`s.** The header carries the spinner and the
 elapsed time, so it is rewritten every 5 Hz tick; the body is the subagent's
@@ -507,9 +568,11 @@ exiting, and a dialog requested *after* shutdown returns its default immediately
 Without that, a tool blocked in `ask_permission` would outlive the interface
 (a deadlock, not an exit).
 
-While a dialog is up the status line says `Waiting for you…` instead of
-`Answering…`: the turn is paused on a tool result, and "answering" would read as
-"already answered".
+While a dialog is up the state says `Waiting for you…` instead of `Answering…`:
+the turn is paused on a tool result, and "answering" would read as "already
+answered". The wording is the label, not the layout — with a plan on screen it
+shows up in the header's parenthesis (`StatusLine.set_busy` is the one place it
+is set, and `busy_state` is where the header reads it).
 
 ### Slash-command menus ride the same screens
 
@@ -540,7 +603,7 @@ layering needed for both meanings to coexist.
 | `Ctrl+Q` | quit (wakes a pending input with EOF) |
 | `Ctrl+R` | toggle every thinking block |
 | `Ctrl+T` | expand all blocks, or collapse all if any is collapsed |
-| `Ctrl+O` | cycle the viewing target: main answer → subagent 1 → … → back to main |
+| `Ctrl+O` | cycle the viewing target: main answer → subagent 1 → … → back to main (clicking an Agents row does the same) |
 | `Alt+0` … `Alt+9` | jump straight to a target (`0` = main answer; out of range clamps to the last) |
 | `Tab` / `Shift+Tab` | slash menu open: apply the candidate; closed: move focus between block titles and the input line |
 | `Esc` | interrupt the running turn (no-op when idle); close the slash menu; cancel the open dialog |
@@ -578,11 +641,12 @@ a click (`Tab` still walks the focus chain; a focused title still toggles on
 - The TUI is mutually exclusive with `--serve` and with a one-shot prompt
   argument — those surfaces own stdout in ways a full-screen app cannot share
   (use `--inline` with a prompt if you need the inline surface).
-- **The Agents panel is navigable but not clickable.** `Ctrl+O` / `Alt+0…9` reach
-  the subagent detail view (see [Agent detail view](#agent-detail-view)); what is
-  still missing is the inline surface's two-step `↓` select + `Enter` confirm, a
-  click-to-open on a fleet row, and a way to dismiss the detail view with `Esc`
-  (`Alt+0` returns instead). The header advertises only the keys that work.
+- **The Agents panel navigates by cycling, not by a two-step select.** `Ctrl+O` /
+  `Alt+0…9` / clicking a row reach the subagent detail view (see [Agent detail
+  view](#agent-detail-view)); what is still missing is the inline surface's
+  two-step `↓` select + `Enter` confirm, and a way to dismiss the detail view
+  with `Esc` (`Alt+0` returns instead). The header advertises only the actions
+  that work.
 - Long answers re-render as Markdown at 10 Hz while streaming; a very long answer
   on a slow terminal is correspondingly heavier than the inline line-commit path.
 
@@ -606,17 +670,33 @@ way: header identity/state/elapsed plus the per-surface hint, the body window
 fallback. The widget half pins `DeckView` (hidden when empty without spending a
 row, height equal to the row count, no wrapping, click never stealing the input
 focus), the compose order (`transcript` → `detail` → `plan-deck` → status line
-→ `prompt-frame` → `agents-deck`, plus the frame's own split into
+(a widget that folds away when the plan carries the state) → `prompt-frame` →
+`agents-deck`, plus the frame's own split into
 `prompt-row` / `prompt-glyph` / `prompt` / `prompt-status`), the per-turn
 lifecycle (`TuiStream.start()` fills all
 four decks, `TurnEnd` retires Agents while Plan and plugin panels stay,
 `todos[:] = …` shows up on the next tick, the fleet is reset per turn) and a
 12-row terminal where both decks stay inside their budget and the transcript
 keeps its three rows. `TestFleetNavigation` drives the detail view through real
-key presses: `Ctrl+O` cycles and hides the transcript, `Alt+N` jumps and clamps,
-the `❯` marker follows the target in the Agents deck, a new turn resets the
-target, an emptied fleet clamps back to the main answer, the body skips rewriting
-itself when nothing changed, and clicking the detail view keeps the input focus.
+key presses and real clicks: `Ctrl+O` cycles and hides the transcript, `Alt+N`
+jumps and clamps, clicking an Agents row opens that subagent (and clicking the
+main row returns to the answer) without stealing the input focus, clicking the
+header or a plugin row does nothing, the `❯` marker follows the target in the
+Agents deck, a new turn resets the target, an emptied fleet clamps back to the
+main answer, and the body skips rewriting itself when nothing changed.
+`TestFleetLines` / `TestCurrentTaskLabel` pin the row semantics: no numbers
+anywhere, the main entry showing the in-progress `activeForm` (falling back to
+`main answer`), and the `{row: target}` map that both surfaces' clicks use. The
+deck's third job — carrying the turn itself — is pinned end to end: `DeckSource`
+merges the status into the header, refuses to merge it when only a queue is left
+(there is no header to absorb it) and reports `False` rather than assuming, clips
+the request title before the count / `▲ stale` / status (`clip_cells`, not
+`len`), and `TestDeckLifecycle` runs a real tick to prove `#spinner` yields while
+a plan is on screen, keeps its label and clock, and comes back once the plan is
+emptied. The inline counterpart (`tests/orchestration/test_fleet_view.py`) pins
+the same rule from the other side: the state appears exactly once on screen, the
+deck/input gap survives the merge, and the merged frame is the same height as the
+old two-row layout — the freed row goes to the transcript, not to the void.
 
 `tests/tui/test_streaming.py` drives the pipeline with **real event objects**
 (`StreamReasoning`, `ToolStartEvent`, `ToolResultEvent`): segment splitting,
@@ -672,8 +752,11 @@ following `Console.mode` and the two token counters; `set_status` reporting "no
 change" so the 5 Hz tick does not re-layout an identical row; blank sink items
 being dropped while composite renderables are kept; every entry getting its gap
 from CSS rather than from printed empty lines; the status line taking its glyph
-from `spin_glyph` and occupying no row when idle; `markdown_answer` carrying the
-configured syntax theme and falling back to `monokai`.
+from `spin_glyph`, occupying no row when idle, and — when it yields to the Plan
+header — still keeping its label and elapsed time (`busy_state` is where the
+parenthesis reads them from, so folding must not stop the clock); and
+`markdown_answer` carrying the configured syntax theme and falling back to
+`monokai`.
 
 Textual's `App.run_test()` + `Pilot` assert **widget state** directly, which is
 what the inline implementation cannot do — there, stream rendering is verified

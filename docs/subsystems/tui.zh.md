@@ -34,26 +34,34 @@ python -m openx.tui            # 离线演示：不起模型、不联网
 │  ▸ ● grep (pattern=…)                                  │
 │  答案（Rich Markdown，数学公式预转换）                   │
 ├───────────────────────────────────────────────────────┤
-│   Plan 1/3                                ← #plan-deck│  计划 + 队列
-│     ✓ 读完流式渲染层                                  │
+│   Plan 接 deck 面板 1/3  (✻ Answering…)   ← #plan-deck│  计划 + 队列
+│     ✓ 读完流式渲染层                                  │  + 本轮状态（括号里）
 │     ✻ 接 deck 面板                                    │
 │   Queue (1)                                           │
 │     ▸ 顺便把文档也更新了                              │
-├───────────────────────────────────────────────────────┤
-│  ✻ Thinking…  (3.4s)  ·  esc to interrupt             │  状态行
 ├───────────────────────────────────────────────────────┤
 │───────────────────────────────────────────────────────│  ← #prompt-row 顶线
 │  ❯ Ask OpenX…  （输入 / 弹出斜杠命令菜单）            │     #prompt-glyph + PromptEditor
 │───────────────────────────────────────────────────────│  ← #prompt-row 底线
 │    auto  ·  1.2k in  ·  3.0k out                      │  ← #prompt-status
 ├───────────────────────────────────────────────────────┤
-│   Agents (2) · ^O switch                ← #agents-deck│  Agents + 插件面板
-│  ❯1 explore streaming · 3 tools · 4s                  │
+│   Agents (2) · ^O or click to switch    ← #agents-deck│  Agents + 插件面板
+│  ❯ main · 接 deck 面板中                              │
+│    ✢ explore streaming · 3 tools · 4s                 │
 │        ⎿  read_file(services/streaming.py)            │
-│   2 ✓ review docs · 5 tools · 9s                      │
-│   0 main · main answer                                │
+│    ✓ review docs · 5 tools · 9s                       │
 │  (^_^) demo-pet · 第 12 帧                            │
 └───────────────────────────────────────────────────────┘
+
+**本轮状态就住在那行计划里。** Plan 面板在场时，状态写进头行的括号——
+`Plan <本轮请求> 1/3 (✻ Answering… 3.4s · esc to interrupt)`，原本夹在 deck
+与输入框之间的 `#spinner` 行整体让位（`display: none`，连它的 CSS `margin`
+一起消失）。两句话说的是同一件事——这一回合在干什么、跑到哪儿了——分成两行
+就等于留下两处可能不同步的地方，还白占一行视口。那一行也**没有丢**：没有计划
+可承载时（只有队列、或根本没有 deck）`StatusLine` 照旧回来；行内那边合并态把
+`_SPINNER_ROWS` 从静态 reserve 里减掉，省下的行还给正文。示意图里的括号为了宽度
+缩成了 `(✻ Answering…)`；屏上恒为 `(✻ <标签> <耗时> · esc to interrupt)`，且
+**只有**请求标题会被截短（见 `ui/_deck.py`）。
 
 没有 Footer：`Ctrl+Q` / `Ctrl+R` / `Ctrl+T` 照常生效，但不在屏幕上常驻展示
 （键位提示只出现在输入行占位符与弹窗的提示行里）。
@@ -63,7 +71,7 @@ python -m openx.tui            # 离线演示：不起模型、不联网
 
 ```
 ┌ 详情 ─────────────────────────────── VerticalScroll ──┐
-│  Agent 1: explore streaming · ✻ running · 3 tools · 4s │  ← #detail-head
+│  explore streaming · ✻ running · 3 tools · 4s         │  ← #detail-head
 │  ● read_file (services/streaming.py)                   │  ← #detail-body
 │    ⎿ 1 2200 行 / 水印                                  │
 │    正在核对 deck 预算与视口裁剪…                        │
@@ -139,8 +147,20 @@ python -m openx.tui            # 离线演示：不起模型、不联网
 | 块 | 默认 | 切换方式 | 内容 |
 |---|---|---|---|
 | `ThinkingBlock` | 折叠 | 点标题栏，或聚焦标题栏后按 Enter | 纯 dim `Text`，**绝不**走 Markdown（围栏与反引号会被重排乱） |
-| `ToolBlock` | 折叠 | 同上 | 结果正文，文本操作**按 diff 着色**：`+` 绿、`-` 红、`@@`/`---`/`+++` dim。有变更预览时（`edit_file` / `write_file`，执行前探测）正文换成 `⎿ +A −D` + 语法高亮 diff，不再回显原始输出——判定来自 `ui/_diff.py`，与行内转录、`openx serve` 的 `diff` 载荷同一份，所以不会出现"一个界面染了色、另一个留白"。标题带状态点（`○` 运行中、`●` 完成、`✕` 出错）与 `名字 (摘要)` |
+| `ToolBlock` | **带变更预览时展开**（`edit_file` / `write_file`），其余折叠 | 同上 | 结果正文，文本操作**按 diff 着色**：`+` 绿、`-` 红、`@@`/`---`/`+++` dim。有变更预览时（执行前探测）正文换成 `⎿ +A −D` + 语法高亮 diff，不再回显原始输出——判定来自 `ui/_diff.py`，与行内转录、`openx serve` 的 `diff` 载荷同一份，所以不会出现"一个界面染了色、另一个留白"。标题带状态点（`○` 运行中、`●` 完成、`✕` 出错）与 `名字 (摘要)` |
 | `ToolGroupBlock` | 折叠 | 同上（Ctrl+T 全量切换也包含它） | 连续**已完成且无错**的可聚合调用（只读探查 + shell，白名单 `ui/_helpers.GROUP_PHRASES`）折成的一行摘要，如 `● Ran 4 commands` / `● Read 2 files, searched 1 pattern`。展开是逐条明细：`● 名字 (参数摘要)` 头行 + `⎿` 结果预览（每条 3 行，超出 `… +N lines`）。措辞与行内聚合同源（`group_summary`），两个界面念同一句话 |
+
+**内容变更默认展开。** diff 就是用户来看的东西——折在一行标题后面，等于"看
+变更"要先交一次按键的税。默认态只在 `ToolBlock.__init__` 里决议一次
+（`diff is None` → 折叠），调用方不再各自判断；显式传 `collapsed=` 时以调用方
+为准。正文上限 `MAX_BODY_LINES` = `ui/_diff.DIFF_DEFAULT_LINES`（40）——与行内
+转录是**同一个数**：一个变更默认能看多少行，不能因为换了个界面就变。Ctrl+T
+仍然表示"全展开"（行内走 `streaming.py::_EXPAND_HARD_CAP` = 200 行；widget 树
+自己折自己）。两条纪律随行：**运行中**正文只出 `running…`、绝不摆预览 diff
+（那个变更还没发生——与"失败后绝不展示未发生的 diff"是同一条纪律的两面）；
+失败的文本操作**保持展开**（折起来会把失败原因藏掉）。因为结果落地时正文会
+一次长到 41 行，`StreamView` 在 `set_result` 之后调 `app.follow_tail()`——只在
+用户本来就贴底时跟随。
 
 `feed()` 追加 token，`freeze(elapsed)` 把标题改成 `● Thought for Ns`。与行内
 实现不同，冻结后的块**仍然可折叠**——widget 还在，重渲即可。
@@ -189,6 +209,15 @@ text/tool 交替——否则新文本会被拼进旧 Markdown、把工具块埋�
 
 工具结果在 provider 给了 `call_id` 时按 id 精确配对，否则退回"同名首个 running"
 （行内规则）。并行调用同一个工具时因此各自落到对的那一块，这一点行内实现做不到。
+
+**文本操作在两个界面上都默认展开**（全屏见上文 `ToolBlock` 默认态；行内见
+`StreamingService._text_op_body`）：行内转录不用按任何键就能看到
+`ui/_diff.DIFF_DEFAULT_LINES`（40）行 diff，Ctrl+T 再推到 `_EXPAND_HARD_CAP`
+（200）——所以在 diff 这条路上热键的含义是"再看更多"，不是"折叠/展开"往返。
+40 同时也是全屏正文上限，而不是"全展开"的理由：行内 scrollback 是 append-only，
+展开着落盘的行折不回来，默认铺 200 行等于一次大重构就永久刷屏。
+`… +N more lines (ctrl+t to expand)` 尾行沿用既有生命周期纪律——热键字样只在块
+还处于易变期时出现，固化进 scrollback 的行改不动。
 
 打断：`Esc` 是 app 的 key binding（带 priority，输入框里打字时也有效）。它调用
 `TuiStream.interrupt`，与行内 `_interrupt` 逐点同义——单回合闩、**只**取消登记
@@ -268,18 +297,32 @@ Textual 的 `Input`。理由只有一条，但很硬：`Input` 的文档模型�
 
 行内把四块状态面板塞进 `Live` 区域一帧一构——**计划**（agent 的 todos）、
 **队列**（流式期敲下的跟进消息）、**Agents**（子代理舰队）与**插件 `ui.panel`
-槽位**——全屏这边把它们做成常驻 widget：`#plan-deck` 在状态行之上、
-`#agents-deck` 在输入行之下。**数据一点没搬家**：`TuiStream.start()` 把
+槽位**——全屏这边把它们做成常驻 widget：`#plan-deck` 在状态行之上（计划在场时
+状态行让位，于是它直接落在输入框上方那一格）、`#agents-deck` 在输入行之下。
+**数据一点没搬家**：`TuiStream.start()` 把
 `_make_display` 给行内的同三个 provider 交给 `app.attach_decks`，由 app 的 5Hz
 定时器渲染（与行内 `Live` 同节拍）。
 
 **行格式只有一份。** `openx/ui/_deck.py` 负责拼行——计划的三种状态（进行中用
 `activeForm`）、全部完成时折叠成单行汇总、队列的 FIFO 全列、Agents 的主条目
-（编号 0）+ 每个**运行中**子代理下面的活动行（`⎿ 工具(摘要)`）、插件面板跳过
-`svg:` 行并把坏 markup 隔离在单个面板内。两个界面的差别只剩**预算**（能花几
-行）与**摆放**（框上还是框下）：`StreamingService._deck_renderable` 那几个方法
-现在是同一批函数的薄包装，于是"两个界面看到的 deck 一样"是代码的性质，而不是
-一条要靠人守的维护承诺。转帧字形也同理下沉到了 `ui/_style.py`。
+（标签是主代理**当前在做的任务**）+ 每个**运行中**子代理下面的活动行
+（`⎿ 工具(摘要)`）、插件面板跳过 `svg:` 行并把坏 markup 隔离在单个面板内。两个
+界面的差别只剩**预算**（能花几行）与**摆放**（框上还是框下）：
+`StreamingService._deck_renderable` 那几个方法现在是同一批函数的薄包装，于是
+"两个界面看到的 deck 一样"是代码的性质，而不是一条要靠人守的维护承诺。转帧字形
+也同理下沉到了 `ui/_style.py`。
+
+**Agents 是选择器，不是列表。** 主条目显示主代理此刻在做什么——计划里
+`in_progress` 那一项的 `activeForm`（`ui/_deck.current_task_label`，与 Plan 面板
+进行中那一行**同一个判定**，于是两块面板不可能各说一件事）；没有进行中项时退回
+`main answer`。其余每行是一个子代理的任务名。**没有编号**：行前缀只有 `❯ ` 或
+`  `（都恒 2 格），标记因此不会被读成序号，也没人会被引去数数。`marked` 是**位置**
+（`0` = 主条目、`i` = 第 i 个子代理）而不是 `view["id"]`——id 是 `FleetMonitor` 的
+登记序号、`reset()` 不清零，而 app 的焦点、行内 `_focus`、`_sync_detail` 的
+`snap[focus - 1]` 全是位置语义。这些行还能**点**：`fleet_panel` 连行带
+`{行号: 目标}` 一起产出（"第几行属于谁"这份算术只有一处），`DeckView` 把点击变成
+`RowClicked(deck, target)`，app 据此改写 `_fleet_focus`——与 `Ctrl+O` 的结果完全
+相同，只是省了一次按键。插件面板的行不在表里，点它们什么也不发生。
 
 **预算。** 行内是纯减法，因为 Rich `Live` 区域是绝对行数；全屏取
 `height // 4` 与 `(height - 固定件 - 间隙 - 3) // 2` 的较小者——比例保证两个
@@ -298,8 +341,8 @@ deck 合计不吃掉半屏，减法保证转录至少三行（12 行终端上只
 
 **几何是显式的。** `DeckView` 把 `styles.height` 写成 `len(rows)`，不赌框架的
 auto-height（deck 行恒 `no_wrap`，一行就是一个终端行）；空时用 `display: none`
-藏起来——margin 也随之消失，正是行内"`_DECK_SPINNER_GAP` 仅在 deck 在场时占位"
-的等价物；运行期**绝不增删子控件**（`SlashMenu` 踩过的坑：容器短暂以空 visual
+藏起来——margin 也随之消失，正是行内"`_DECK_GAP` 仅在 deck 在场时占位"的等价
+物；运行期**绝不增删子控件**（`SlashMenu` 踩过的坑：容器短暂以空 visual
 参与渲染会让 `render_strips` 崩）。deck 高度变化后 app 会补一次贴底滚动，
 免得"长高了就不再跟随"。
 
@@ -356,16 +399,19 @@ import `Agent`，阈值只存在于一处。
 
 ### 子代理详情视图
 
-`Ctrl+O` 循环切换观看目标（`Alt+0…9` 直选）：目标 `0` 是主回答、`1..N` 是第 N
-个子代理。选中时隐藏 `#transcript`、在原位显示 `#detail`——正是行内"正文槽切到
-那个子代理"，而输入行与两块 deck 原地不动，于是看着它的时候仍能插一句跟进。
+`Ctrl+O` 循环切换观看目标（`Alt+0…9` 直选，**点 Agents 的对应行**也一样）：目标
+`0` 是主回答、`1..N` 是第 N 个子代理。选中时隐藏 `#transcript`、在原位显示
+`#detail`——正是行内"正文槽切到那个子代理"，而输入行与两块 deck 原地不动，于是
+看着它的时候仍能插一句跟进。详情头行用**任务名**指认子代理（`explore streaming ·
+running · 3 tools · 4s`），前面同样不带编号。
 
 **为什么不用 `↓` 和 `Enter`？** 行内 deck 是"`↓` 选中 + `Enter` 确认"，那能成立
 只因为行内输入行在流式期不接收编辑。全屏的输入行始终可编辑，而 `↑`/`↓` 的第一
 含义已经是"翻历史 / 移光标"（`tests/tui/test_input.py` 两条都钉着），所以按键是
-`Ctrl+O`（循环）与 `Alt+0…9`（直选）。Agents 头行写的是 `· ^O switch`——共享渲染
-函数把提示文案做成参数（`fleet_lines(hints=…)` 接受 `True` / `False` / 字符串）：
-头行绝不能承诺按不动的键，而"不动"并不是行内文案之外唯一的选择。
+`Ctrl+O`（循环）与 `Alt+0…9`（直选）——再加上鼠标：指着哪一行就是哪一行，没有
+歧义。Agents 头行写的是 `· ^O or click to switch`——共享渲染函数把提示文案做成
+参数（`fleet_panel(hints=…)` 接受 `True` / `False` / 字符串）：头行绝不能承诺做
+不到的动作，而"做不到"并不是行内文案之外唯一的选择。
 
 **头行与正文是两个 `Static`。** 头行带转帧与耗时，每 5Hz 一拍都要重写；正文是
 子代理的捕获流，只有来了新行才变（按 `plain` 签名去重，与 `DeckView` 同款）。
@@ -420,8 +466,9 @@ renderable、选项表）——加第四种弹窗不该需要写第三个屏。
 也立刻返回默认值。没有这一条，卡在 `ask_permission` 里的工具会比界面活得久
 （那是死锁，不是退出）。
 
-弹窗期间状态行改说 `Waiting for you…` 而不是 `Answering…`：回合正停在工具结果
-上，继续显示"在回答"会被读成"已经答完了"。
+弹窗期间状态改说 `Waiting for you…` 而不是 `Answering…`：回合正停在工具结果上，
+继续显示"在回答"会被读成"已经答完了"。改的是标签而不是排版——计划在场时它出现在
+头行的括号里（唯一设置它的是 `StatusLine.set_busy`，读它的是 `busy_state`）。
 
 ### slash 命令菜单也走同一对屏
 
@@ -478,10 +525,10 @@ renderable、选项表）——加第四种弹窗不该需要写第三个屏。
   同样警告后回退；显式传 `--tui` 才以 2 退出并给安装指引。
 - TUI 与 `--serve`、以及一次性 prompt 参数互斥——那两条路径对 stdout 的
   占用方式，全屏 app 无法共享（要行内界面配 prompt 就加 `--inline`）。
-- **Agents 面板可键盘导航，但点不动。** `Ctrl+O` / `Alt+0…9` 能到达子代理详情
-  视图（见[子代理详情视图](#子代理详情视图)）；仍缺的是行内那套两步式 `↓` 选中 +
-  `Enter` 确认、点舰队行开详情、以及用 `Esc` 关掉详情（现在是 `Alt+0` 回去）。
-  头行只写真正能按的键。
+- **Agents 面板是"循环切换"，不是"两步选择"。** `Ctrl+O` / `Alt+0…9` / 点行都
+  能到达子代理详情视图（见[子代理详情视图](#子代理详情视图)）；仍缺的是行内那套
+  两步式 `↓` 选中 + `Enter` 确认，以及用 `Esc` 关掉详情（现在是 `Alt+0` 回去）。
+  头行只写真正做得到的动作。
 - 长答案流式期按 10Hz 重渲 Markdown；慢终端上的超长答案因此比行内的逐行固化
   路径更重。
 
@@ -534,14 +581,25 @@ app）钉住行语义：计划三态与 `activeForm`、全完成折叠成一行�
 （`budget`）、尾部未成行的 `pending` 片段、`(no output yet)`、坏 markup 回落
 纯文本。控件那半钉住 `DeckView`（空则隐藏且不占行、高度等于行数、不折行、点击
 不夺输入行焦点）、compose 顺序（`transcript` → `detail` → `plan-deck` → 状态行
-→ `prompt-frame` → `agents-deck`，以及框内自身的
+（计划承载状态时它折叠让位，但控件仍在）→ `prompt-frame` → `agents-deck`，以及框内自身的
 `prompt-row` / `prompt-glyph` / `prompt` / `prompt-status` 从属关系）、回合
 生命周期（`TuiStream.start()` 后四块都在、
 `TurnEnd` 让 Agents 退场而计划与插件面板留存、`todos[:] = …` 下一拍可见、舰队
 每轮归零）以及 12 行小终端上两个 deck 都在预算内、转录仍留三行。
-`TestFleetNavigation` 用真实按键驱动详情视图：`Ctrl+O` 循环并隐藏转录、
-`Alt+N` 直选与钳位、Agents 行的 `❯` 标记跟随目标、新回合归零、舰队清空后钳回
-主回答、正文未变时不重写、点详情不夺输入行焦点。
+`TestFleetNavigation` 用真实按键与真实点击驱动详情视图：`Ctrl+O` 循环并隐藏
+转录、`Alt+N` 直选与钳位、点 Agents 某行打开对应子代理（点主条目回到主回答）且
+不夺输入行焦点、点头行与插件面板行什么也不发生、Agents 行的 `❯` 标记跟随目标、
+新回合归零、舰队清空后钳回主回答、正文未变时不重写、点详情不夺输入行焦点。
+`TestFleetLines` / `TestCurrentTaskLabel` 钉住行语义：面板里没有任何编号、主条目
+显示进行中那一项的 `activeForm`（没有则退回 `main answer`）、以及两个界面的点击
+共用的 `{行号: 目标}` 表。deck 的第三件差事——承载回合本身——两头都钉死：
+`DeckSource` 会把状态并进头行、只有队列时拒绝合并（没有头行可吸）、并用返回值
+**回报**而不是让调用方假设；标题按 `clip_cells`（不是 `len`）先于计数 /
+`▲ stale` / 状态段截断；`TestDeckLifecycle` 跑真实一拍证明计划在场时 `#spinner`
+让位、标签与计时仍在、计划清空后回到原位。行内的对位测试
+（`tests/orchestration/test_fleet_view.py`）从另一侧钉同一条规矩：状态在屏上只
+出现一次、deck 与输入框之间那一格在合并后仍然存在、合并态的组高与旧的两行排版
+**全等**——省下的那一行给了正文，不是扔进虚空。
 
 `tests/tui/test_layout.py` 钉住"版面共用"这份契约：console 的
 `print_sent_message` 产出 `UserMessage` 控件（通栏 app 宽、方括号字面显示、颜色
@@ -549,8 +607,9 @@ app）钉住行语义：计划三态与 `activeForm`、全完成折叠成一行�
 `ui/_helpers.status_text(...)`，并跟随 `Console.mode` 与那两个 token 计数；
 `set_status` 在内容未变时回报"未变"，5Hz 节拍因此不会重排一行同样的字；空白
 sink 条目被丢弃而复合 renderable 保留；每个条目的节距来自 CSS 而不是打印的空行；
-状态行的字形取自 `spin_glyph`，空闲时一行都不占；`markdown_answer` 带上配置的
-高亮主题、取不到时回落 `monokai`。
+状态行的字形取自 `spin_glyph`，空闲时一行都不占；让位给 Plan 头行时同样不占行，
+但标签与耗时照旧维护（头行括号里的文字就是从 `busy_state` 读的，折叠不能停表）；
+`markdown_answer` 带上配置的高亮主题、取不到时回落 `monokai`。
 
 Textual 的 `App.run_test()` + `Pilot` 直接断言**widget 状态**——这正是行内
 实现做不到的（那边流式渲染靠 `pyte` 屏幕快照验证）。六个文件都用

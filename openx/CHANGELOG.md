@@ -4,6 +4,111 @@ All notable changes to OpenX. One `## <version> — <title>` section per release
 newest first; parsed at runtime by `openx/changelog.py` into the startup panel
 and `/release-notes`.
 
+## 0.1.42 — The plan says what it is for, and the picker stops counting
+
+- **The Plan header now carries the turn's request and the turn's state, so the
+  state line goes away.** It used to read `Plan 1/3` with a separate
+  `✻ Answering… 3s · esc to interrupt` row underneath the deck. It now reads
+  `Plan explain the streaming layer 1/3 (✻ Answering… 3s · esc to interrupt)`:
+  a plan is *for* something, and that something is its title; the row it replaces
+  was the same sentence about the same turn, written twice — two places that can
+  disagree, plus a row of viewport. One function builds the parenthesised segment
+  for both surfaces (`ui/_deck.status_paren`, fed by `StatusLine.busy_state`
+  full-screen and `_spinner_text`'s label inline), and `plan_queue` reports
+  whether the status was actually absorbed — so a caller never *assumes* the row
+  is gone. It only is when a Plan block was really drawn: a queue-only deck has
+  no header to merge into, and a plan squeezed out by the budget must not swallow
+  the state (it would simply vanish).
+- **The saved row goes back to the transcript, on both surfaces.** Inline, the
+  merged frame subtracts `_SPINNER_ROWS` from the static `_VIEWPORT_RESERVE`
+  before computing the body window; full-screen, `StatusLine.set_collapsed`
+  folds the widget (`display: none`, so its CSS margin goes too) while keeping
+  the label and start time alive — the header's parenthesis is read from
+  `busy_state`, and folding is "said somewhere else", not "not happening".
+  Without that arithmetic the group would be one row *shorter* than before and
+  the anchor would move every time a todo list appeared — the jitter this budget
+  exists to prevent. `test_merged_status_hands_the_row_back_to_the_body` pins the
+  two layouts to the same height.
+- **The title yields before the numbers do.** A long request is clipped by
+  *cells* (`ui/_deck.clip_cells` — CJK and emoji are two columns, and a
+  character-count clamp would leave a line still too wide, which Rich then
+  trims from the tail: the tail is the count, the `▲ stale` marker and the state
+  segment). Below eight spare cells the title is dropped entirely rather than
+  leaving a stump — `解构…` reads like a plan item, not like a heading.
+- **Agents is a picker, not a numbered list.** The rows were `❯1 explore
+  streaming · 3 tools · 4s` — an index next to a spinner that invites you to
+  count, and whose numbers came from `FleetMonitor` registration counters that
+  `reset()` never rewinds. They are now `✢ explore streaming · 3 tools · 4s` with
+  a constant two-cell marker (`❯ ` / `  `), and the leading entry is the main
+  agent labelled with *what it is doing* — the `activeForm` of the plan's
+  in-progress item (`current_task_label`, the same verdict the Plan row makes, so
+  the two panels cannot tell two stories), falling back to `main answer`. The
+  detail header drops its `Agent N:` prefix for the same reason.
+- **You can click an Agents row.** `fleet_panel` returns the rows *and* a
+  `{row: target}` map (the row arithmetic exists once, so nothing re-counts the
+  activity lines), `DeckView` turns a click into `RowClicked`, and the app
+  assigns `_fleet_focus` — exactly what `Ctrl+O` does, one keystroke cheaper.
+  The header says `· ^O or click to switch`, because a header must never
+  advertise an action that does nothing; plugin-panel rows carry no target and
+  clicks on them are inert.
+
+## 0.1.41 — Content changes open by default
+
+- **Text-operation blocks (`edit_file` / `write_file`) now show their diff without
+  a keystroke.** The full-screen `ToolBlock` used to mount collapsed like every
+  other tool, so the change — the one thing you actually came to read — hid behind
+  a title line until you clicked it. It now mounts expanded when it carries a
+  change preview (`ToolBlock.__init__`: `diff is None` → collapsed), and an
+  explicit `collapsed=` still wins. Think-before-you-read was exactly backwards:
+  the diff *is* the answer to "what did it do".
+- **The inline transcript follows suit: the diff fold budget goes 12 → 40 rows.**
+  Both surfaces take the number from one place (`ui/_diff.DIFF_DEFAULT_LINES`),
+  because how much of a change is visible by default must not depend on which
+  interface you happen to be in. 40 rather than "everything" is deliberate: the
+  inline scrollback is append-only, so lines committed expanded can never be folded
+  back, and 200 rows by default would permanently flood the transcript for one
+  large refactor. Ctrl+T still goes to the 200-row hard cap there — on the diff
+  path the hotkey now means "show even more", not "fold/unfold".
+- **Running a change no longer pre-announces it.** While a text operation is still
+  executing, the full-screen body shows `running…` instead of the preview diff —
+  same rule the inline path already had (and the same rule as "a failed operation
+  never shows the unapplied diff"). A failed operation also keeps its expanded
+  state: folding it back would hide why it failed.
+- **The transcript follows the diff into view.** A block body grows up to 41 rows
+  when the result lands, so `StreamView` calls `app.follow_tail()` after
+  `set_result` — following only when the view was already at the bottom, so a
+  scrollback review is never yanked away.
+
+## 0.1.40 — The approval prompt stops speaking JSON
+
+- **Permission prompts now lead with what is about to happen instead of dumping
+  `json.dumps(args, indent=2)`.** The body used to be the tool's raw arguments,
+  so approving a shell call meant parsing `{"command": …, "timeout": 60}` in your
+  head first. It now reads `$ npm test` on a bright line, with at most two dim
+  `· cwd: openx/`-style lines for disambiguation (formats follow Claude Code's
+  `Bash command` / path / `Grep pattern` shape). Write and edit tools still show
+  the syntax-highlighted diff; that path is unchanged.
+- **`ui/_tool_preview.py` is the single format source** (`format_tool_preview` →
+  `primary` lines + `meta` lines, plus `preview_text` for rich surfaces). The
+  `· ` prefix is the split marker: the executor builds the plain-text body once
+  and all three surfaces — inline dialog, the streaming panel below the input
+  box, and the full-screen TUI modal — render that same body, so the prompt
+  looks the same wherever you approve it.
+- **Unknown tools fall back to `key: value` lines, never JSON.** Third-party
+  plugin tools and MCP servers with custom schemas get one line per argument
+  (dedicated builders cover `shell`, `write_file`, `edit_file`, `read_file`,
+  `grep`, `glob`, `list_directory`, `web_*`, `task`, `workflow`, `todo_write`,
+  `ask_user`, `memory`, MCP (`mcp__server__tool`), and the plugin tools).
+  Output is bounded: ≤ 8 preview lines, values clipped at 100 chars, longer
+  commands per-line clipped with `…`, and anything hidden collapses into
+  `· … +N more` — a long `write_plugin` body can no longer eat the viewport.
+- **The streaming panel keeps its budget.** The embedded prompt lives below the
+  input frame and shares the viewport with the fleet/plugin panels, so it shows
+  one bright line plus at most two meta lines (each still exactly one terminal
+  row, `no_wrap` + ellipsis). Previously it squeezed the JSON into a single
+  100-character line, which was both unreadable and still tall enough to cost a
+  row.
+
 ## 0.1.39 — The full-screen transcript folds command sprees
 
 - **Consecutive completed tool calls now fold into a one-line summary in the default

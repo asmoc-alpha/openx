@@ -166,9 +166,9 @@ class TuiStream:
       / :class:`ToolStarted` / :class:`ToolFinished` 入队，``StreamView`` 在
       app 的排空节拍里落成 widget；
     - **状态层（deck）**：``todos_provider`` / ``todos_stale`` / ``fleet`` /
-      ``panels`` 在 ``start()`` 时交给 ``app.attach_decks``——计划、队列、
-      Agents、插件面板从此由 app 的 5Hz 定时器渲染（行格式与行内共用
-      ``ui/_deck.py``）；
+      ``panels`` / ``request`` 在 ``start()`` 时交给 ``app.attach_decks``——计划、
+      队列、Agents、插件面板从此由 app 的 5Hz 定时器渲染（行格式与行内共用
+      ``ui/_deck.py``）；``request`` 是本轮用户请求，Plan 头行拿它当标题；
     - **舰队生命周期**：构造时 ``fleet.reset()``（与行内 ``StreamingService``
       逐字同位置同理由——实例每轮新建，等于每轮重置）。
 
@@ -186,6 +186,7 @@ class TuiStream:
         fleet: Optional[Any] = None,
         panels: Optional[Any] = None,
         tool_lookup: Optional[Any] = None,
+        request: str = "",
     ) -> None:
         self._console = console
         self._app = app
@@ -200,6 +201,8 @@ class TuiStream:
         self._todos_stale = todos_stale
         self._fleet = fleet
         self._panels = panels
+        # 本轮用户请求原文 → Plan 头行的计划标题（行内同名字段、同一个用途）
+        self._request = request
         self._input_tokens = input_tokens
         # 接口兼容参数（见类 docstring）：保留是为了让交互层的构造点无需分叉
         self._tool_lookup = tool_lookup
@@ -245,7 +248,8 @@ class TuiStream:
         if callable(attach):
             with contextlib.suppress(Exception):
                 attach(todos=self._todos_provider, stale=self._todos_stale,
-                       fleet=self._fleet, panels=self._panels)
+                       fleet=self._fleet, panels=self._panels,
+                       request=self._request)
         self._queue.push(StreamStart())
 
     def feed(self, chunk: Any) -> None:

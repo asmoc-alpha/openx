@@ -8,7 +8,8 @@
 - edit_file.execute 输出附带紧凑 unified diff；
 - print_file_diff：rich Syntax 彩色渲染（缓冲捕获断言文本内容）+ 无变化提示；
 - 执行器接线：manual 模式 edit_file 弹窗收到 diff 三元组且 details 被抑制；
-  预览失败（多匹配）回退 JSON 参数；无 preview_diff 的工具 diff=None。
+  预览失败（多匹配）回退可读参数预览（不再打印裸 JSON）；无 preview_diff
+  的工具 diff=None、正文是 ``ui/_tool_preview`` 的可读形态。
 
 风格：pytest-asyncio auto、手写 Fake、禁 unittest.mock。
 
@@ -27,6 +28,7 @@ from openx.permissions import Permission, PermissionLevel, PermissionRules
 from openx.services.tool_executor import ToolExecutor
 from openx.tools.base import Tool, ToolResult
 from openx.tools.file_tools import EditFileTool, WriteFileTool
+from openx.tools.shell_tools import ShellTool
 from openx.ui._components.misc import MiscMixin
 from openx.utils.text import unified_diff_text
 
@@ -303,8 +305,8 @@ class TestExecutorDiffWiring:
         call = console.calls[0]
         assert call["diff"] == (str(target), "", "print(1)\n")
 
-    async def test_ambiguous_edit_falls_back_to_json_details(self, tmp_path):
-        """预览 None（多匹配）→ details 回退 JSON、diff=None，弹窗照常。"""
+    async def test_ambiguous_edit_falls_back_to_readable_preview(self, tmp_path):
+        """预览 None（多匹配）→ details 回退可读预览、diff=None，弹窗照常。"""
         f = tmp_path / "a.py"
         f.write_text("dup\ndup\n")
         console = FakeDiffConsole()
@@ -318,9 +320,13 @@ class TestExecutorDiffWiring:
         assert pc.approved  # 弹窗照常批准（execute 阶段才会报错）
         call = console.calls[0]
         assert call["diff"] is None
-        assert "dup" in call["details"] and call["details"].startswith("{")
+        # 旧的 old_text / new_text 内容仍在，但不再是裸 JSON（无 `{`/`":`）
+        assert "dup" in call["details"]
+        assert not call["details"].startswith("{")
+        assert '":' not in call["details"]
+        assert str(f) in call["details"]
 
-    async def test_tool_without_preview_gets_json_details(self, tmp_path):
+    async def test_tool_without_preview_gets_readable_details(self, tmp_path):
         console = FakeDiffConsole()
         ex = _executor(console)
         await ex.prepare(
@@ -328,7 +334,21 @@ class TestExecutorDiffWiring:
         )
         call = console.calls[0]
         assert call["diff"] is None
-        assert '"x"' in call["details"]
+        # 未知工具：每个参数一行 `key: value`（原先是 json.dumps 的裸 JSON）
+        assert call["details"] == "x: 1"
+
+    async def test_shell_details_show_the_command(self, tmp_path):
+        """shell 的审批正文是命令本身（Claude Code 的 ``$ cmd``），不是 JSON。"""
+        console = FakeDiffConsole()
+        ex = _executor(console)
+        await ex.prepare(
+            "shell", ShellTool(str(tmp_path)),
+            json.dumps({"command": "npm test", "timeout": 120}), "t5",
+        )
+        details = console.calls[0]["details"]
+        assert details.splitlines()[0] == "$ npm test"
+        assert "timeout: 120s" in details
+        assert '"command"' not in details
 
     async def test_denied_edit_not_executed(self, tmp_path):
         f = tmp_path / "a.py"

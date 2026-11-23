@@ -54,7 +54,8 @@ from ..ui._helpers import (
 # 文本操作（create/update/delete）的变更前后对比渲染：分类 + 多语言高亮 diff
 # （纯展示层，见 ui/_diff.py）。
 from ..ui._diff import (
-    TEXT_OP_TOOLS, classify_text_op, diff_line_style, op_style, text_op_lines,
+    DIFF_DEFAULT_LINES, TEXT_OP_TOOLS, classify_text_op, diff_line_style, op_style,
+    text_op_lines,
 )
 from ..ui._style import (
     ACCENT, ACCENT_BOLD, DIM, GUTTER, MARK_INFO, MARK_PENDING,
@@ -64,14 +65,19 @@ from ..ui._style import (
 # 一份**——两端只差预算与摆放位置，行内容不许各写一套（见 ui/_deck.py）。
 # 各块的行数上限（DECK_PLAN_ROWS 等）也定义在那里，这边不再抄一份。
 from ..ui._deck import (
+    current_task_label,
     deck_line,
     deck_markup,
     detail_lines,
     fleet_lines,
-    plan_queue_lines,
+    plan_queue,
     plugin_lines,
+    status_paren,
     to_group,
 )
+# 权限审批正文的「主体 / 元信息」拆分与格式约定（``· `` 前缀）——与
+# ui/_components/dialogs、tui/modals 共用同一份，见 ui/_tool_preview.py。
+from ..ui._tool_preview import META_PREFIX, split_preview
 
 # 进行中动画字形 = Claude Code 星形家族（定义在 ui/_style.py，与标记
 # 家族同处一地；取代原盲文点阵 ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏）。同一家族的静态
@@ -127,11 +133,13 @@ _MIN_FORCE_REFRESH = 0.2
 # between body and spinner; after done(): printed into scrollback).
 _BODY_FRAME_GAP = 1
 
-# 计划/队列面板（deck）与进行中 spinner（Answering…）行之间的段落间距空行数。
-# spinner 行渲染在 deck **之下**、与之隔此空行——仅 deck 在场时占位，故计入
-# 动态 extra 预算而非静态 _VIEWPORT_RESERVE。
-# Paragraph gap between the plan/queue deck and the spinner line below it.
-_DECK_SPINNER_GAP = 1
+# 计划/队列面板（deck）与它下方那块（进行中的状态行，或——状态合并进
+# Plan 头行时的——输入框）之间的段落间距空行数。仅 deck 在场时占位，故计入
+# 动态 extra 预算而非静态 _VIEWPORT_RESERVE。合并态下这一行变成"deck 与框"
+# 之间的段落间距：两种形态都留一格，deck 才不会贴在框线上。
+# Paragraph gap under the plan/queue deck — before the status line, or the
+# input frame when the status has merged into the Plan header.
+_DECK_GAP = 1
 
 # 渲染响应窗口时为组内"非响应"部分预留的行数。**由各部分派生而非写死**
 # ——reserve 与 _BODY_FRAME_GAP 必须同步（8/1 与 9/2 都自洽，但 8/2 会让
@@ -152,6 +160,11 @@ _VIEWPORT_RESERVE = (
 # running 工具长输出裁尾时易变区首行的"上文在易变区外"标记
 # （固化行在 scrollback，终端原生上翻可见，无需标记）。
 _SCROLL_MARKER = "↑ …"
+
+# 权限面板里参数预览的元信息行上限（``· cwd: …`` 这类消歧小字）。面板住在
+# 输入框下方、与舰队/插件面板共享视口，主体一行 + 小字两行是"看得懂"与
+# "别挤掉正文"的折中；更多内容仍有选项行下方的提示与转录可查。
+_PERM_META_ROWS = 2
 
 # 状态层（deck，frame 之上）的行数上限：计划面板最多 DECK_PLAN_ROWS 条
 # todos、队列面板最多 DECK_QUEUE_ROWS 条待发提示、舰队最多 DECK_FLEET_ROWS
@@ -204,10 +217,14 @@ def _markdown_safe(src: str) -> Any:
 _RESULT_MAX_LINES = 3
 _ERROR_MAX_LINES = 10
 _EXPAND_HARD_CAP = 200
-# 文本操作（write_file/edit_file）的变更前后对比折叠态行数上限。比普通结果
-# 的 3 行宽——diff 是用户在转录里回看的核心信息，12 行覆盖绝大多数小改动，
-# 更大的改动仍可 Ctrl+T 展开（走 _EXPAND_HARD_CAP）。
-_DIFF_MAX_LINES = 12
+# 文本操作（write_file/edit_file）的变更前后对比**默认就是展开的**：额度取
+# ui/_diff.DIFF_DEFAULT_LINES（40 行，与全屏 ToolBlock 的正文上限同一个数）。
+# 为什么默认展开：diff 是用户在转录里回看的核心信息，"先按一次键才看得见改
+# 了哪几行"是把看变更当成额外操作。为什么不是"全展开"：行内转录是 append-only
+# scrollback，铺进去的行收不回来，200 行默认会把一次大重构永久刷屏——Ctrl+T
+# 仍是全展开（走 _EXPAND_HARD_CAP），这里只是**默认额度**。
+# 注意：Ctrl+T 的语义因此是"从 40 行到 200 行"而不是"折叠 ⇄ 展开"。
+_DIFF_DEFAULT_LINES = DIFF_DEFAULT_LINES
 _GUTTER = GUTTER    # Claude Code 结果槽线符号（U+23BF；定义在 ui/_style.py）
 
 # ── 工具调用聚合展示（对标 Claude Code 的折叠摘要）────────────────
@@ -393,10 +410,15 @@ class StreamingService:
         fleet: Optional[Any] = None,
         panels: Optional[Any] = None,
         tool_lookup: Optional[Any] = None,
+        request: str = "",
     ) -> None:
         self._console = console
         self._rich = console._console
         self._input_tokens = input_tokens
+        # 本轮用户请求（原文）：Plan 头行的**计划标题**——计划是为一件事做的，
+        # 那件事就是它该顶着的标题（见 ui/_deck.plan_queue 的 goal）。空串
+        # （旧调用方 / 测试替身）→ 头行与合并前逐字节相同。
+        self._request = request
         # 工具查询（展示层）：``name -> Tool`` 或 None。仅用于文本操作块——
         # ToolStart 时（执行前）对 write_file/edit_file 调其只读
         # ``preview_diff`` 取变更前后内容，供转录内联 diff + 操作分类。
@@ -941,8 +963,13 @@ class StreamingService:
         """权限选择面板 → ``(Group | None, 行数)``（框之下、舰队之上）。
 
         紧凑布局：问题行（Allow 工具? 原因）+ 变更摘要行（diff 路径
-        或截断参数）+ 选项（❯ 标记当前项）+ 按键提示。取代旧版占满
+        或参数预览）+ 选项（❯ 标记当前项）+ 按键提示。取代旧版占满
         全屏的权限弹窗——上方内容照常展示。
+
+        参数预览（``ui/_tool_preview`` 的纯文本形态）分两段：**主体**一行
+        （``$ <command>`` / 路径 / pattern，亮字）说清要干什么，**元信息**
+        最多两行（``· cwd: …``，dim）供消歧。此前这里是把 ``json.dumps``
+        压成一行 100 字的摘要——审批者得先在心里解析 JSON 才看得懂。
         """
         perm = self._permission
         if perm is None:
@@ -960,8 +987,14 @@ class StreamingService:
             except Exception:
                 pass
         elif perm["details"]:
-            summary = " ".join(perm["details"].split())[:100]
-            rows.append(self._deck_line(f"  {summary}", "dim"))
+            primary, meta = split_preview(perm["details"])
+            if primary:
+                rows.append(self._deck_line(f"  {primary[0]}", "bold white"))
+            shown = meta[: _PERM_META_ROWS]
+            rows.extend(self._deck_line(f"  {META_PREFIX}{m}", DIM) for m in shown)
+            hidden = (len(primary) - 1) + (len(meta) - len(shown))
+            if hidden > 0:
+                rows.append(self._deck_line(f"  {META_PREFIX}… +{hidden} more", DIM))
         for i, (label, _value) in enumerate(perm["options"]):
             if i == perm["selected"]:
                 rows.append(self._deck_markup(
@@ -1141,27 +1174,33 @@ class StreamingService:
         # cancel() 的最终构建必跳过两区，frame 复为末元素（_frame_on_screen
         # 复用链前提）；_last_deck_h 只记框下（舰队）行数供 cancel 擦除。
         if not self._done:
-            deck, deck_h = self._deck_renderable(snap)
+            deck, deck_h, status_merged = self._deck_renderable(snap)
             perm_deck, perm_h = self._permission_renderable()
             fleet_deck, fleet_deck_h = self._fleet_deck_renderable(snap)
             plugin_deck, plugin_h = self._plugin_deck_renderable()
         else:
-            deck, deck_h = None, 0
+            deck, deck_h, status_merged = None, 0, False
             perm_deck, perm_h = None, 0
             fleet_deck, fleet_deck_h = None, 0
             plugin_deck, plugin_h = None, 0
-        # 额外行 → 视口预算：deck 与 spinner 之间的段落间距空行也计入（deck
+        # 额外行 → 视口预算：deck 与它下方那格之间的段落间距空行也计入（deck
         # 在场才有）——否则易变区预算多算 1 行，整组会顶到视口底边、复活光标抖动。
-        deck_gap_h = _DECK_SPINNER_GAP if deck is not None else 0
+        deck_gap_h = _DECK_GAP if deck is not None else 0
         extra = deck_h + deck_gap_h + perm_h + fleet_deck_h + plugin_h
+        # 状态已并进 Plan 头行 → 状态行这一行不再画出来。它的行数在静态
+        # _VIEWPORT_RESERVE 里——不把这一行还给正文，整组会比不合并时矮 1 行：
+        # 于是一份 todos 出现/消失就会挪动整组高度（锚点漂移 = 贴底抖动的老伤），
+        # 而且白扔一行视口。合并态把它减掉，组高恒等于"没有 Plan 面板"时。
+        reserve = _VIEWPORT_RESERVE - (_SPINNER_ROWS if status_merged else 0)
 
         body_added = False
         if self._focus > 0 and snap:
-            parts.append(self._detail_view(snap[self._focus - 1], extra))
+            parts.append(self._detail_view(snap[self._focus - 1], extra,
+                                           reserve=reserve))
             body_added = True
         else:
             # body = 未固化行（易变尾）；已固化行在 scrollback，不进组
-            vol = self._volatile_view(extra)
+            vol = self._volatile_view(extra, reserve=reserve)
             if vol is not None:
                 parts.append(vol)
                 body_added = True
@@ -1170,13 +1209,15 @@ class StreamingService:
         if body_added and not self._done:
             parts.extend(Text("") for _ in range(_BODY_FRAME_GAP))
 
-        # deck（Plan/Queue）渲染在 spinner **之上**；Answering… 行在其下、
-        # 隔 _DECK_SPINNER_GAP 空行（段落间距，用户界面需求）。deck 恒在
+        # deck（Plan/Queue）渲染在状态行**之上**（状态未合并且 deck 在场时，
+        # 状态行在其下、隔 _DECK_GAP 空行——段落间距，用户界面需求）。deck 恒在
         # not _done 分支产出（done 时置 None），故间距行必与 deck 成对。
         if deck is not None:
             parts.append(deck)
-            parts.extend(Text("") for _ in range(_DECK_SPINNER_GAP))
-        if not self._done:
+            parts.extend(Text("") for _ in range(_DECK_GAP))
+        # 合并态（计划面板已把状态写进头行）不再单开状态行：同一件事说两遍，
+        # 还白占一行——用户要求"合并成一行"。
+        if not self._done and not status_merged:
             parts.append(self._spinner_text(elapsed))
         parts.append(self._console._frame_renderable(
             self._input_tokens, self._token_count
@@ -1457,7 +1498,7 @@ class StreamingService:
                 text.append(seg.text, seg.style)
         return text
 
-    def _volatile_view(self, extra: int = 0):
+    def _volatile_view(self, extra: int = 0, *, reserve: int = _VIEWPORT_RESERVE):
         """Live 区 body = 未固化行（易变尾）。已固化行在 scrollback 不
         进组——擦重写区从"整尾窗"缩到"易变尾"，闪烁结构性消失。尾部
         工具块（已完成 + running）以 hints=True 重渲染——已完成的走
@@ -1468,6 +1509,11 @@ class StreamingService:
         总行数——易变区可视预算相应收紧（整组高度恒 ≤ 视口，同 HEAD 的
         ``height - _VIEWPORT_RESERVE - extra`` 公式，funnel WIP 没吃 extra
         会在浮层在场时撑爆视口，此处补齐）。
+
+        ``reserve``：本帧的静态 chrome 行数（默认 :data:`_VIEWPORT_RESERVE`）。
+        状态并进 Plan 头行时少占 1 行（见 ``_build_renderable``），这一行必须
+        还给正文窗口——否则整组比不合并时矮一行，锚点高度随 Plan 面板在不在
+        而变。
         """
         lines = self._body_lines()
         if self._rich is None:
@@ -1508,7 +1554,7 @@ class StreamingService:
             height = self._rich.height
         except Exception:
             height = 24
-        cap = max(5, height - _VIEWPORT_RESERVE - extra)
+        cap = max(5, height - reserve - extra)
         parts: list = []
         if pre_think:
             think_budget = max(1, cap - 4) if self._reasoning_expanded else None
@@ -1713,12 +1759,14 @@ class StreamingService:
         头行 ``[{态色}●] [op] name(summary)``：running dim、done green、
         error red。**文本操作**（write_file/edit_file，带变更预览）另加
         ``create``/``update``/``delete`` 操作标记（绿/黄/红）与转录内联、
-        按文件扩展名多语言高亮的**变更前后对比**（见 :meth:`_text_op_body`）。
-        其余工具结果 ⎿ 槽线块：折叠 3 行（错误 10 行）+ "… +N lines"；空输出
-        ``(No output)``。Ctrl+T 展开（硬上限 200 行）**仅作用于未固化块** →
-        热键字样只在 ``hints=True``（易变显示渲染）出现；固化渲染（进
-        scrollback）不带字样——提示随内容生命周期（同 thinking 纪律）。
-        running 记录的结果槽行另见 :meth:`_running_row`（转帧/静态两形态）。
+        按文件扩展名多语言高亮的**变更前后对比**（见 :meth:`_text_op_body`；
+        默认展开 40 行，与全屏工具块一致）。其余工具结果 ⎿ 槽线块：折叠 3
+        行（错误 10 行）+ "… +N lines"；空输出 ``(No output)``。Ctrl+T 展开
+        （硬上限 200 行）**仅作用于未固化块** → 热键字样只在 ``hints=True``
+        （易变显示渲染）出现；固化渲染（进 scrollback）不带字样——提示随内容
+        生命周期（同 thinking 纪律）。
+        running 记录的结果槽行另见 :meth:`_running_row`（转帧/静态两形态）；
+        running 期间**不渲染 diff**（那个变更还没发生，见上方分支）。
         """
         from ..orchestration.fleet import _tool_call_summary
         from ..ui._style import MARK_INFO, SUCCESS_STYLE, ERROR_STYLE, DIM
@@ -1794,14 +1842,18 @@ class StreamingService:
     def _text_op_body(self, record: "_ToolRecord", hints: bool) -> list:
         """文本操作的变更前后对比块：``⎿ +A −D`` 统计行 + 多语言高亮 diff。
 
-        折叠 _DIFF_MAX_LINES 行、Ctrl+T 展开（_EXPAND_HARD_CAP）；热键字样
-        只在易变期（``hints``）出现（同既有工具结果块纪律）。行内容**不在这
-        里拼**：``ui/_diff.text_op_lines`` 与全屏工具块共用一份（全屏那边同
-        样要 ``⎿ +A −D`` + 语言高亮）。绝不改动模型可见输出。
+        **默认展开**到 :data:`_DIFF_DEFAULT_LINES`（40 行，与全屏工具块正文
+        上限同一个数）；Ctrl+T 走到全展开 ``_EXPAND_HARD_CAP``（200 行）——
+        也就是说这个热键在这里的含义是"再展开"，不是"折叠 ⇄ 展开"的回程。
+
+        热键字样只在易变期（``hints``）出现（同既有工具结果块纪律：已固化进
+        scrollback 的行改不动，提示即谎言）。行内容**不在这里拼**：
+        ``ui/_diff.text_op_lines`` 与全屏工具块共用一份（全屏那边同样要
+        ``⎿ +A −D`` + 语言高亮）。绝不改动模型可见输出。
         """
-        expanded = self._tools_expanded
-        cap = _EXPAND_HARD_CAP if expanded else _DIFF_MAX_LINES
-        more_hint = " (ctrl+t to expand)" if (hints and not expanded) else ""
+        fully = self._tools_expanded          # Ctrl+T：全展开（硬上限）
+        cap = _EXPAND_HARD_CAP if fully else _DIFF_DEFAULT_LINES
+        more_hint = " (ctrl+t to expand)" if (hints and not fully) else ""
         theme = getattr(
             getattr(self._console, "config", None), "syntax_theme", "monokai"
         )
@@ -1809,7 +1861,7 @@ class StreamingService:
             record.diff, theme=theme, max_lines=cap, more_hint=more_hint,
             indent="     ",
         )
-        if expanded:
+        if fully:
             tail = " · ctrl+t to collapse" if hints else ""
             rows.append(Text.from_markup(f"[dim]     (diff{tail})[/]"))
         return rows
@@ -1850,14 +1902,46 @@ class StreamingService:
             spans.append((label[end + 1:], DIM))
         return spans
 
+    def _status_label(self) -> str:
+        """状态行的标签：还没吐出正文 → ``Thinking…``，有了 → ``Answering…``。
+
+        单独的状态行与 Plan 头行括号里那段（:meth:`_status_paren`）说的是
+        同一件事，取词只在这一处——两处各写一遍就迟早各说一句。
+        """
+        return "Thinking…" if not self._has_body() else "Answering…"
+
+    def _status_paren(self) -> str:
+        """Plan 头行末尾的状态段：``(✻ Answering… 42s · esc to interrupt)``。
+
+        与 :meth:`_spinner_text` **同源**（同一标签、同一计时、同一句
+        ``esc to interrupt``），只是排版并进头行（``ui/_deck.status_paren``，
+        全屏界面用同一个函数）。未 ``start()``（``_t0`` 还是 0）→ 空串：
+        没有回合在跑，就没有"进行中"可报。
+        """
+        if not self._t0:
+            return ""
+        return status_paren(
+            self._status_label(), time.monotonic() - self._t0,
+            glyph=_spin_glyph())
+
+    def _width(self) -> int:
+        """量到的渲染宽度（量不到 → 0 = 不截断，交给 Rich 的 ellipsis）。"""
+        try:
+            return int(self._rich.width)
+        except Exception:
+            return 0
+
     def _spinner_text(self, elapsed: float) -> Text:
         """Animated braille spinner + 标签扫光 — 单一强调色（v0.5.0 去掉
         彩虹循环：色彩循环是游乐场气质，静止色相 + 动态字形/字重同样
         传达"进行中"）。标签（Thinking…/Answering…）带移动高亮窗
         （:meth:`_shimmer_spans`，参考 OpenClaw tui-waiting.ts）——
-        文字内容恒定、只有样式逐帧移动，缓存/帧 diff 不变量不破。"""
+        文字内容恒定、只有样式逐帧移动，缓存/帧 diff 不变量不破。
+
+        Plan 面板在场时这一行不再单独渲染（状态已并进 Plan 头行），改动见
+        ``_build_renderable``；此处保持"独立成行"的原样（前导缩进、双空格）。"""
         glyph = _SPIN[int(elapsed * 1000 / _SPIN_MS) % len(_SPIN)]
-        label = "Thinking…" if not self._has_body() else "Answering…"
+        label = self._status_label()
         # "esc to interrupt" 常驻提示（v0.4.1）：思考与输出阶段都可打断，
         # 能力必须可见——用户报告"不知道能打断"即缺此提示。
         # （窗内滚动提示已随尾窗删除：scrollback 原生上翻无需热键。）
@@ -1908,14 +1992,19 @@ class StreamingService:
         return max(0, height - _VIEWPORT_RESERVE - 5 - extra_reserve)
 
     def _deck_renderable(self, snap: list, extra_reserve: int = 0) -> tuple:
-        """构建**上状态层** → ``(Group | None, 行数)``（渲染在输入框之上）。
+        """构建**上状态层** → ``(Group | None, 行数, 状态是否已上头行)``。
 
         数据两路：``todos_provider``（计划面板）与排队待发的跟进消息
         （FIFO 全列：跨轮留存的 ``console._input_queue`` + 本轮流式中新排的
         ``self._queued``；后者 ``stop()`` 时才并入前者，故两源从不同帧出现，
-        顺序拼接即全貌、无重复）。行格式与折叠语义见
-        ``ui/_deck.plan_queue_lines``。``todos_stale`` 决定 Plan 头行是否标
-        ``▲ stale``（清单过期——模型若干轮没更新过它）。
+        顺序拼接即全貌、无重复）。行格式与折叠语义见 ``ui/_deck.plan_queue``。
+        ``todos_stale`` 决定 Plan 头行是否标 ``▲ stale``（清单过期——模型若干轮
+        没更新过它）；``self._request`` 是头行的计划标题；``_status_paren()``
+        是并进头行的进行中状态段。
+
+        第三项为真 → 调用方**不再渲染状态行**（同一件事已经写在头行里了，
+        而那一行在 Plan 面板在场时是被"合并"掉的：用户界面需求）。只有队列
+        面板（无计划块）时它为假——那时头行不存在，状态行必须照旧。
 
         fail-open：任何异常（坏 todos 数据、console 取高失败……）落回
         无 deck——与 _LiveView 的回落哲学一致，状态层绝不拖垮主渲染。
@@ -1937,26 +2026,45 @@ class StreamingService:
         console_q = getattr(self._console, "_input_queue", None) or []
         queue_items = [str(q) for q in list(console_q)]
         queue_items += [str(q) for q in queued_now]
-        rows = plan_queue_lines(
+        rows, status_merged = plan_queue(
             todos, queue_items, budget=self._deck_budget(extra_reserve),
-            stale=stale, spin=self._deck_spin)
+            stale=stale, spin=self._deck_spin, goal=self._request,
+            status=self._status_paren(), width=self._width())
         if not rows:
-            return None, 0
-        return Group(*rows), len(rows)
+            return None, 0, False
+        return Group(*rows), len(rows), status_merged
+
+    def _current_task_label(self) -> str:
+        """主代理"当前在做什么"→ 一行任务名（Agents 主条目的标签）。
+
+        取 ``todos_provider`` 里 ``in_progress`` 那项（``ui/_deck.
+        current_task_label``，与 Plan 面板进行中那一行同一个判定）。providers
+        是一次属性访问（``agent.todos``），所以每帧多问一次也不值得到处传
+        参数；取数失败一律兜成空串——状态层绝不因取数拖垮渲染。
+        """
+        if self._todos_provider is None:
+            return ""
+        try:
+            return current_task_label(list(self._todos_provider()))
+        except Exception:
+            return ""
 
     def _fleet_deck_renderable(self, snap: list) -> tuple:
         """构建**下状态层** → ``(Group | None, 行数)``（渲染在输入框之下）。
 
-        子代理列表含**主代理条目（编号 0）**：行内的 ↓ 选中 + Enter 把主
-        视图切到选中条目（0 = 主回答，1..N = 子代理详情），故 ``❯`` 标记
-        待确认选择（优先）或当前视图条目、头行带操作提示。行格式（含运行中
-        代理的活动行）见 ``ui/_deck.fleet_lines``。
+        列表是**选择器**：主条目显示主代理当前的任务名（
+        :meth:`_current_task_label`），其余每行是一个子代理的任务名，前缀只有
+        ``❯`` 标记、没有编号。行内的 ↓ 选中 + Enter 把主视图切到选中条目
+        （0 = 主回答，1..N = 子代理详情），故 ``❯`` 标记待确认选择（优先）或
+        当前视图条目（**位置语义**：0 = 主条目、i = 第 i 个子代理），头行带
+        操作提示。行格式（含运行中代理的活动行）见 ``ui/_deck.fleet_panel``。
         """
         marked = (
             self._fleet_selected if self._fleet_selected >= 0 else self._focus
         )
         rows = fleet_lines(snap, budget=self._deck_budget(), marked=marked,
-                           spin=self._deck_spin)
+                           spin=self._deck_spin,
+                           main_label=self._current_task_label())
         if not rows:
             return None, 0
         return Group(*rows), len(rows)
@@ -1982,7 +2090,8 @@ class StreamingService:
         return Group(*rows), len(rows)
 
 
-    def _detail_view(self, view: dict, deck_h: int):
+    def _detail_view(self, view: dict, deck_h: int,
+                     *, reserve: int = _VIEWPORT_RESERVE):
         """Ctrl-O 切换到的子代理详情视图：头行 + 捕获事件流的末尾窗口。
 
         行怎么拼**不在这里**：``ui/_deck.detail_lines`` 与全屏界面共用一份
@@ -1991,12 +2100,14 @@ class StreamingService:
         区域是绝对行数，必须从视口高度里把固定件、deck 与头行扣掉。纯
         Text.from_markup 行（非 Markdown）：子代理流以工具指示行为主，每
         tick 重建 ≤200 行成本可忽略，无需缓存、无闪烁面。
+
+        ``reserve`` 同 :meth:`_volatile_view`：合并态少占一行状态行。
         """
         try:
             height = self._rich.height
         except Exception:
             height = 24
-        max_lines = max(3, height - _VIEWPORT_RESERVE - deck_h - 1)
+        max_lines = max(3, height - reserve - deck_h - 1)
         return to_group(detail_lines(
             view, budget=max_lines, spin=self._deck_spin))
 

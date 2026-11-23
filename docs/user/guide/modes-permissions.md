@@ -51,6 +51,25 @@ When you approve a prompt you can choose "don't ask again" — the rule is store
 managed with `/permissions` (`/permissions rm <pattern>`, `/permissions clear`). Use
 `--auto-approve` or `/auto-approve` to skip prompts entirely.
 
+## What the approval prompt shows
+
+The prompt leads with what is actually about to happen, never with raw JSON
+arguments:
+
+- **Write / edit tools** render the change as a syntax-highlighted diff
+  (`path`, `+N −M`, and the changed lines).
+- **Everything else** renders a parameter preview: one bright line for the thing
+  itself — `$ <command>` for `shell`, the path for file tools, the pattern for
+  `grep`, the remote tool name for MCP — followed by up to a couple of dim
+  `· key: value` lines that disambiguate it (`· cwd: openx/`, `· timeout: 120s`,
+  `· server: github`). Anything longer collapses into `· … +N more`.
+- Unknown tools (third-party plugin tools, MCP servers with custom schemas) fall
+  back to one `key: value` line per argument — still readable, still never JSON.
+
+The same body is rendered by all three surfaces (inline dialog, streaming panel
+below the input box, full-screen TUI modal), so what you approve looks the same
+wherever you approve it.
+
 ## See also
 
 - [Commands](commands.md) — `/mode`, `/auto-approve`, `/permissions`

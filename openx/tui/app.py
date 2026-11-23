@@ -14,6 +14,10 @@
     │ SlashMenu                    输入行下方的 `/` 候选浮层
     └ agents-deck (DeckView)       Agents + 插件面板（输入框之下，空则隐藏）
 
+计划面板在场时状态行**让位**：标签 + 耗时 + ``esc to interrupt`` 写进 Plan
+头行的括号里（``ui/_deck.status_paren``，行内同款）。一行说一件事，省下
+的那行还给转录。
+
 排版纪律：**取自行内，逐列一致**。所有 chrome 一律 ``padding: 0``，缩进只
 来自两个界面共用的行格式（``ui/_deck.py`` 的 deck 行、``ui/_style.py`` 的
 字形家族、``ui/_helpers.py`` 的 ``done_line`` / ``status_text``）；条目之间的
@@ -54,7 +58,8 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Static
 
-from ..ui._style import ACCENT
+from ..ui._deck import status_paren
+from ..ui._style import ACCENT, spin_glyph
 from .blocks import StatusLine, ThinkingBlock, UserMessage
 from .deck import DeckSource, DeckView, DetailView
 from .history import PromptHistory
@@ -163,17 +168,21 @@ class OpenXTui(App[None]):
         height: 1;
     }
     /* 转帧行：文本自带 2 空格缩进（与行内 ``  ✻ Answering…`` 逐列一致），
-       空闲时 StatusLine 自己 ``display = False``——空白行不占视口。 */
+       空闲时 StatusLine 自己 ``display = False``——空白行不占视口。计划
+       面板在场时也折叠（状态并进 Plan 头行的括号）：``display: none`` 连
+       高度一起带走，那一行就真的还给了转录。 */
     #spinner {
         height: 1;
         padding: 0;
     }
     /* 状态层（deck）两个槽位：计划/队列在输入行**之上**、Agents 与插件面板
        在其**之下**（与行内同序）。各自与相邻区域隔 1 空行——行内靠
-       _DECK_SPINNER_GAP 显式占位，这里用 margin：deck 不在场时
+       _DECK_GAP 显式占位，这里用 margin：deck 不在场时
        ``display: none`` 会把 margin 一并带走，正是"仅 deck 在场才占位"。
        高度由 DeckView.set_rows 显式写成 len(rows)（行恒 no_wrap，
-       一行 ≡ 一行），CSS 不写 height。 */
+       一行 ≡ 一行），CSS 不写 height。计划面板在场时它和输入框之间那一格
+       由本 margin 提供（状态行已折叠），与行内"deck 之后恒隔 _DECK_GAP 行"
+       逐行对齐。 */
     #plan-deck {
         padding: 0;
         margin-bottom: 1;
@@ -322,7 +331,8 @@ class OpenXTui(App[None]):
         Binding("ctrl+t", "toggle_all", "全部折叠/展开", show=False,
                 priority=True),
         # 舰队导航：`Ctrl+O` 循环切换主回答 ⇄ 各子代理详情（行内同一个键、
-        # 同一语义），`Alt+0..9` 直选（0 = 主视图）。同理提权——输入行是
+        # 同一语义），`Alt+0..9` 直选（0 = 主视图），**点 Agents 行**也切换
+        # （见 `on_deck_view_row_clicked`）。同理提权——输入行是
         # TextArea，全局动作必须先于控件绑定求值。
         # **不用 ↑/↓**：全屏的输入行始终可编辑，方向键的第一含义是翻历史/
         # 移光标（tests/tui/test_input.py 钉着）；行内那套"↓ 选中 + ↵ 确认"
@@ -543,6 +553,16 @@ class OpenXTui(App[None]):
                 pass
         return self._transcript
 
+    def follow_tail(self) -> None:
+        """贴底跟随（``StreamView`` 在工具块正文增长后用）。
+
+        薄壳：行为与 :meth:`_scroll_to_end` **完全相同**——用户已上翻回看
+        历史时不抢滚动位置，只在本来就贴底时跟随。单独开一个公开名字，是
+        为了不让 ``tui/view.py`` 去碰 app 的私有方法（那条路以后要重命名时
+        不该连累两处）。
+        """
+        self._scroll_to_end()
+
     def _scroll_to_end(self) -> None:
         """贴底跟随；用户回看历史时不抢滚动位置。"""
         try:
@@ -635,6 +655,7 @@ class OpenXTui(App[None]):
         stale: Optional[Callable[[], bool]] = None,
         fleet: Optional[Any] = None,
         panels: Optional[Any] = None,
+        request: str = "",
     ) -> None:
         """接线四路 deck 数据源（``TuiStream.start()`` 每回合调一次）。
 
@@ -643,12 +664,15 @@ class OpenXTui(App[None]):
         Agents 的显隐不看这里，看 :attr:`_stream_active`。
         ``stale`` 是计划新鲜度（``agent.todos_stale``）：清单过期时 Plan
         头行标 ``▲ stale``——面板照旧渲染，但不再冒充实时进度。
+        ``request`` 是本轮用户请求原文：Plan 头行的**计划标题**（"这个计划
+        是为做成什么"）。每回合重设，回合结束后的计划面板顶着它留到下一轮。
 
         每个回合把视图焦点**归零**（回主回答）：与行内 ``StreamingService.
         start()`` 的"每轮干净起点"同语义——新回合的第一帧绝不能还停在上一轮
         的某个子代理详情上（那个视图甚至已经不在新快照里了）。
         """
-        self._decks.configure(todos=todos, stale=stale, fleet=fleet, panels=panels)
+        self._decks.configure(todos=todos, stale=stale, fleet=fleet,
+                              panels=panels, request=request)
         self._fleet_focus = 0
         self._tick_decks()   # 立刻画一帧：别让 deck 晚 200ms 才出现
 
@@ -662,6 +686,18 @@ class OpenXTui(App[None]):
         queue = getattr(console, "_input_queue", None) if console else None
         return [str(item) for item in list(queue or [])]
 
+    def _status_paren(self) -> str:
+        """Plan 头行括号里那段状态（``(✻ Answering… 42s · esc to interrupt)``）。
+
+        直接从状态行控件取 :attr:`StatusLine.busy_state`——同一份标签、同一个
+        计时起点，于是"独立成行"与"并进头行"两种排版说的是同一句话（行内
+        那边也是同一个函数 ``ui/_deck.status_paren``）。空闲 → 空串。
+        """
+        state = self.query_one("#spinner", StatusLine).busy_state
+        if state is None:
+            return ""
+        return status_paren(state[0], state[1], glyph=spin_glyph())
+
     def _tick_decks(self) -> None:
         """5Hz：四路数据 → 两段行（上半进输入框之上，下半进其下）。
 
@@ -669,20 +705,30 @@ class OpenXTui(App[None]):
         高度有变化时补一次贴底滚动：deck 变高会压缩转录，用户正停在底部
         时必须继续跟着底走（``_scroll_to_end`` 自己会放过"正在回看历史"
         的情形）。焦点在子代理详情时同一拍里把它一并刷新（同一份舰队快照）。
+
+        **状态行的两种排版在一处切换**：计划面板在场时状态并进 Plan 头行，
+        ``#spinner`` 折叠（省 1 行视口，也免得同一件事说两遍）；没有计划
+        （或只有队列面板）时它照旧独立成行。
         """
         if self._tui_closed:
             return
         try:
-            top, bottom = self._decks.rows(
+            top, bottom, targets, status_merged = self._decks.rows(
                 height=self.size.height,
                 turn_active=self._stream_active,
                 queue=self._queued_items(),
                 marked=self._fleet_focus,
+                status=self._status_paren(),
+                width=self.size.width,
             )
             changed = self.query_one("#plan-deck", DeckView).set_rows(top)
+            # ``targets``：下半行 → 要切到的视图。与行同一份算术，DeckView
+            # 只负责把"点了第几行"翻成那个值（见 ``on_deck_view_row_clicked``）。
             changed = self.query_one(
-                "#agents-deck", DeckView).set_rows(bottom) or changed
+                "#agents-deck", DeckView).set_rows(bottom, targets) or changed
             changed = self._sync_detail() or changed
+            changed = self.query_one(
+                "#spinner", StatusLine).set_collapsed(status_merged) or changed
             # 输入框第 4 行（mode · N in · N out）跟同一拍走：模式可被
             # ``/plan`` 之类就地改掉，token 数每回合都在长，5Hz 足够。
             self.refresh_prompt_status()
@@ -691,7 +737,23 @@ class OpenXTui(App[None]):
         if changed:
             self._scroll_to_end()
 
-    # ── 子代理详情视图（Ctrl+O）──────────────────────────────────
+    # ── 子代理详情视图（Ctrl+O / 点 Agents 行）─────────────────────
+
+    def on_deck_view_row_clicked(self, message: DeckView.RowClicked) -> None:
+        """点 Agents 的某一行 = 切到那一项（与 ``Ctrl+O`` / ``Alt+N`` 等价）。
+
+        目标由 ``DeckSource`` 与行一起产出（``0`` = 主回答、``i`` = 第 i 个子
+        代理），这里只管落位：改焦点，然后**立刻**跑一拍 deck——等 5Hz 那拍
+        就是"点了以后过一会儿才动"，而这一拍的成本和定时器那一拍完全一样。
+
+        焦点语义已经由 ``_sync_detail`` 兜底（越界归零），所以舰队被
+        ``reset()`` 清空时也不会停在一个不存在的代理上。输入行焦点不受影响：
+        ``DeckView`` 不可聚焦、这里也不 ``focus()``。
+        """
+        if message.deck != "agents-deck":
+            return
+        self._fleet_focus = int(message.target)
+        self._tick_decks()
 
     def _sync_detail(self) -> bool:
         """焦点 → 详情视图的显隐与内容。返回**是否发生了可见变化**。
@@ -1051,17 +1113,20 @@ class OpenXTui(App[None]):
         # 队列面板读的是 console._input_queue（与真 REPL 同一条通道）
         console._input_queue.append("顺手把 Agents 行也接上")
         self.attach_console(console)
+        # 本轮请求同时是用户横幅的内容与 Plan 头行的计划标题（生产路径由
+        # ``_make_display`` 把 ``user_input`` 传进来，同一个值）。
+        request = "解释一下这个仓库的流式渲染是怎么做的"
         stream = TuiStream(
             console, app=self,
             todos_provider=lambda: todos,
             fleet=_DemoFleet(),
             panels=_DemoPanels(),
             tool_lookup=_demo_tool_lookup,
+            request=request,
         )
-        exit_phrase = "解释一下这个仓库的流式渲染是怎么做的"
         # 用户回合：走与生产路径同一个入口（``Console.print_sent_message``
         # 的 TUI 后端），演示因此能自检横幅的宽度与配色。
-        self.print_sent_message(exit_phrase)
+        self.print_sent_message(request)
 
         stream.start()
         for chunk in (

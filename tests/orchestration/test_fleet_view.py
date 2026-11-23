@@ -229,7 +229,7 @@ class Harness:
     """带 providers 的 StreamingService + pyte 屏幕。"""
 
     def __init__(self, rows: int = 24, cols: int = 80,
-                 todos=None, fleet=None, stale=None):
+                 todos=None, fleet=None, stale=None, request: str = ""):
         self.screen = pyte.Screen(cols, rows)
         self.screen.set_mode(pyte.modes.LNM)
         self.pyte = pyte.Stream(self.screen)
@@ -251,6 +251,8 @@ class Harness:
             todos_stale=(stale if callable(stale) else (lambda: bool(stale)))
             if stale is not None else None,
             fleet=fleet,
+            # 本轮请求 = Plan 头行的计划标题（生产路径由 _make_display 传）
+            request=request,
         )
 
     def refresh(self):
@@ -307,25 +309,73 @@ class TestDeckRendering:
         assert "正在实现 X" in deck_text           # in_progress 显示 activeForm
         assert "todo task" in deck_text
 
-    def test_spinner_renders_below_plan_with_gap(self, deterministic_live):
-        """Answering… 行渲染在 Plan 面板**下方**、与之隔 1 空行（用户界面需求）。"""
+    def test_status_merges_into_plan_header(self, deterministic_live):
+        """状态并进 Plan 头行——不再单开 Answering 行（用户界面需求）。
+
+        计划面板在场时，"这一回合在干什么"只有一处：头行末尾的括号
+        ``(✳ Answering… 3s · esc to interrupt)``。同一件事说两遍只会让用户
+        去比对两行会不会不同步，还白占一行视口。
+        """
         h = Harness(todos=TODOS)
         h.svc.start()
         h.svc.feed("answer text")
         h.refresh()
         rows = h.rows()
         plan_y = next(y for y, r in enumerate(rows) if "Plan" in r)
-        spin_y = next(
-            y for y, r in enumerate(rows) if "esc to interrupt" in r)
+        assert "1/3" in rows[plan_y], rows[plan_y]
+        assert "esc to interrupt" in rows[plan_y], rows[plan_y]
+        assert ("Answering…" in rows[plan_y]
+                or "Thinking…" in rows[plan_y]), rows[plan_y]
+        # 状态只出现一次（并进头行后不再有独立的转帧行）
+        assert sum("esc to interrupt" in r for r in rows) == 1, rows
+        # deck 与框之间恰隔 1 空行：状态行让位后这一格仍是段落间距
         frame_y = h.frame_row()
-        assert plan_y < spin_y < frame_y, "Answering 行须在 plan 之下、框之上"
-        # Plan 面板末行与 spinner 行之间恰隔 1 空行（段落间距）。
-        last_plan_y = max(y for y in range(plan_y, spin_y) if rows[y].strip())
-        assert spin_y - last_plan_y == 2
-        assert rows[last_plan_y + 1].strip() == ""
+        last_deck_y = max(y for y in range(plan_y, frame_y) if rows[y].strip())
+        assert frame_y - last_deck_y == 2, rows
+        assert rows[last_deck_y + 1].strip() == ""
+
+    def test_status_keeps_its_own_row_without_a_plan(self, deterministic_live):
+        """没有计划块（只有队列）→ 头行不存在，状态行必须照旧独立成行。"""
+        h = Harness()                      # 无 todos provider
+        h.svc._console._input_queue.append("later")
+        h.svc.start()
+        h.svc.feed("answer text")
+        h.refresh()
+        rows = h.rows()
+        queue_y = next(y for y, r in enumerate(rows) if "Queue" in r)
+        spin_y = next(y for y, r in enumerate(rows) if "esc to interrupt" in r)
+        assert queue_y < spin_y < h.frame_row(), rows
+        assert spin_y == queue_y + 3, rows     # 头行 + 条目 + 1 空行
+        assert rows[spin_y - 1].strip() == ""
+
+    def test_plan_header_carries_the_request_as_title(self, deterministic_live):
+        """头行标题 = 本轮请求（计划是为一件事做的，标题就是那件事）。"""
+        h = Harness(todos=TODOS, request="解释一下流式渲染")
+        h.svc.start()
+        h.svc.feed("answer text")
+        h.refresh()
+        rows = h.rows()
+        plan_y = next(y for y, r in enumerate(rows) if "Plan" in r)
+        assert "Plan 解释一下流式渲染 1/3" in rows[plan_y], rows[plan_y]
+        # 计数与状态段永远完整：标题只能被截短，不能把它们挤掉
+        assert "esc to interrupt" in rows[plan_y]
+
+    def test_goal_is_truncated_before_the_status(self, deterministic_live):
+        """窄终端：先截标题（``…`` 收尾），计数与状态段完整保留。"""
+        h = Harness(cols=58, todos=TODOS, request="解" * 40)
+        h.svc.start()
+        h.svc.feed("answer text")
+        h.refresh()
+        rows = h.rows()
+        plan_y = next(y for y, r in enumerate(rows) if "Plan" in r)
+        head = rows[plan_y]
+        assert head.rstrip().endswith("esc to interrupt)"), head
+        assert "1/3" in head
+        assert "…" in head, head
+        assert len(head.rstrip()) <= 58
 
     def test_fleet_list_renders_below_frame(self, deterministic_live):
-        """子代理列表渲染在输入框之下，含主条目 0（用户需求 1）。"""
+        """子代理列表渲染在输入框之下，主条目显示主代理当前任务（用户需求）。"""
         mon = FleetMonitor()
         h = Harness(todos=TODOS, fleet=mon)
         h.svc.start()
@@ -337,8 +387,11 @@ class TestDeckRendering:
         y_plan = next(y for y, r in rows if "Plan" in r)
         y_agents = next(y for y, r in rows if "Agents" in r)
         assert y_plan < frame_y < y_agents, "plan 在框上、舰队列表在框下"
-        # 主条目 0：焦点 0（主视图）时 ❯ 标记在主条目上
-        assert any("❯0" in r and "main" in r for _, r in rows)
+        # 主条目：焦点 0（主视图）时 ❯ 标记在主条目上，标签是当前任务名
+        # （TODOS 里 in_progress 那项的 activeForm），且**没有编号**。
+        assert any(r.strip().startswith("❯ main · 正在实现 X")
+                   for _, r in rows), rows
+        assert not any("❯0" in r or " 0 main" in r for _, r in rows)
 
     def test_fleet_rows_and_overflow(self, deterministic_live):
         mon = FleetMonitor()
@@ -428,7 +481,7 @@ class TestDeckRendering:
         mon.register("x" * 200)  # 超长标签不得换行撑高（start 后登记）
         h.refresh()
         rc = h.svc._rich
-        deck, deck_h = h.svc._deck_renderable(mon.snapshot())
+        deck, deck_h, _merged = h.svc._deck_renderable(mon.snapshot())
         lines = rc.render_lines(deck, pad=False)
         assert len(lines) == deck_h
         # 下状态层（舰队列表）同守单行不变量
@@ -463,7 +516,7 @@ class TestPlanCollapse:
     def test_collapsed_deck_height_is_one(self, deterministic_live):
         h = Harness(todos=self._todos(*["completed"] * 4))
         h.svc.start()
-        deck, deck_h = h.svc._deck_renderable([])
+        deck, deck_h, _merged = h.svc._deck_renderable([])
         assert deck_h == 1
         # 单行不变量：返回行数 ≡ 实际渲染行数
         assert len(h.svc._rich.render_lines(deck, pad=False)) == deck_h
@@ -472,7 +525,7 @@ class TestPlanCollapse:
         """未全完成 → 维持逐条（含进行中的 activeForm）。"""
         h = Harness(todos=self._todos("completed", "in_progress", "pending"))
         h.svc.start()
-        deck, deck_h = h.svc._deck_renderable([])
+        deck, deck_h, _merged = h.svc._deck_renderable([])
         assert deck_h == 4            # 头部 + 三行项
         text = "\n".join(
             "".join(s.text for s in ln if not s.is_control)
@@ -485,7 +538,7 @@ class TestPlanCollapse:
         """超过 DECK_PLAN_ROWS（ui/_deck）的全完成列表仍然只占 1 行（折叠优先）。"""
         h = Harness(todos=self._todos(*["completed"] * 10))
         h.svc.start()
-        _deck, deck_h = h.svc._deck_renderable([])
+        _deck, deck_h, _merged = h.svc._deck_renderable([])
         assert deck_h == 1
 
 
@@ -506,7 +559,7 @@ class TestPlanStaleness:
 
     @staticmethod
     def _text(h) -> str:
-        deck, _deck_h = h.svc._deck_renderable([])
+        deck, _deck_h, _merged = h.svc._deck_renderable([])
         return "\n".join(
             "".join(s.text for s in ln if not s.is_control)
             for ln in h.svc._rich.render_lines(deck, pad=False)
@@ -533,15 +586,15 @@ class TestPlanStaleness:
         """行数必须与未标记时相同——它是视口预算与擦除算术的输入。"""
         fresh = Harness(todos=self._PLAN, stale=False)
         fresh.svc.start()
-        _d, fresh_h = fresh.svc._deck_renderable([])
+        _d, fresh_h, _m = fresh.svc._deck_renderable([])
 
         stale = Harness(todos=self._PLAN, stale=True)
         stale.svc.start()
-        _d, stale_h = stale.svc._deck_renderable([])
+        _d, stale_h, _m = stale.svc._deck_renderable([])
 
         assert fresh_h == stale_h == 4        # 头部 + 三行项
         # 单行不变量照旧：返回行数 ≡ 实际渲染行数
-        deck, _h = stale.svc._deck_renderable([])
+        deck, _h, _m = stale.svc._deck_renderable([])
         assert len(stale.svc._rich.render_lines(deck, pad=False)) == stale_h
 
     def test_broken_provider_degrades_to_fresh(self, deterministic_live):
@@ -680,12 +733,12 @@ class TestCtrlOFocus:
         h.refresh()
         # 主视图：有 answer、无详情头
         text = "\n".join(r for _, r in h.nonempty())
-        assert "main answer" in text and "Agent 1:" not in text
+        assert "main answer" in text and "alt+0 back" not in text
 
         h.svc._capture._hotkeys.append("\x0f")  # Ctrl-O → 子代理 1
         h.refresh()
         text = "\n".join(r for _, r in h.nonempty())
-        assert "Agent 1: find auth code" in text
+        assert "find auth code" in text and "alt+0 back" in text
         assert "grep" in text and "found 3 files" in text  # 捕获流
         assert "alt+0 back" in text
         assert h.svc._focus == 1
@@ -694,7 +747,7 @@ class TestCtrlOFocus:
         h.refresh()
         assert h.svc._focus == 0
         text = "\n".join(r for _, r in h.nonempty())
-        assert "main answer" in text and "Agent 1:" not in text
+        assert "main answer" in text and "alt+0 back" not in text
 
     def test_focus_reset_on_next_start(self, deterministic_live):
         h, mon = self._harness_with_agent()
@@ -800,7 +853,7 @@ class TestAltNumberSelect:
         h.refresh()
         assert h.svc._focus == 2
         text = "\n".join(r for _, r in h.nonempty())
-        assert "Agent 2: review diff" in text
+        assert "review diff" in text and "alt+0 back" in text
         assert "read_file" in text               # 该代理的捕获流
 
     def test_alt_zero_returns_to_main(self, deterministic_live):
@@ -815,7 +868,7 @@ class TestAltNumberSelect:
         h.refresh()
         assert h.svc._focus == 0
         text = "\n".join(r for _, r in h.nonempty())
-        assert "main answer" in text and "Agent 1:" not in text
+        assert "main answer" in text and "alt+0 back" not in text
 
     def test_alt_number_clamps_to_last_agent(self, deterministic_live):
         h, mon = self._harness_two_agents()
@@ -823,7 +876,7 @@ class TestAltNumberSelect:
         h.svc._capture._hotkeys.append("\x1b9")  # 只有 2 个代理 → 钳到 2
         h.refresh()
         assert h.svc._focus == 2
-        assert "Agent 2:" in "\n".join(r for _, r in h.nonempty())
+        assert "review diff" in "\n".join(r for _, r in h.nonempty())
 
     def test_alt_number_noop_without_agents(self, deterministic_live):
         h = Harness(todos=TODOS)
@@ -833,21 +886,24 @@ class TestAltNumberSelect:
         h.refresh()
         assert h.svc._focus == 0
 
-    def test_deck_rows_numbered_with_focus_marker(self, deterministic_live):
-        """deck 舰队行带编号；正在查看的代理前缀 ❯（恒 2 格宽）。"""
+    def test_deck_rows_marked_without_numbers(self, deterministic_live):
+        """deck 舰队行**没有编号**，正在查看的代理前缀 ``❯ ``（恒 2 格宽）。"""
         h, mon = self._harness_two_agents()
         h.refresh()
         rows = [r for _, r in h.nonempty()]
-        # 未聚焦：两行皆 " N …" 编号
-        assert any(" 1 " in r and "find auth code" in r for r in rows)
-        assert any(" 2 " in r and "review diff" in r for r in rows)
+        # 未聚焦：两行都以 2 格空白起，行里只有任务名与计数，没有条目编号
+        fleet_rows = [r for r in rows if "find auth code" in r or "review diff" in r]
+        assert len(fleet_rows) == 2, rows
+        assert all(r.startswith("  ") for r in fleet_rows), fleet_rows
+        assert all(not r[2:3].isdigit() for r in fleet_rows), fleet_rows
         assert any("↓ select" in r for r in rows)  # 提示行
 
         h.svc._capture._hotkeys.append("\x1b2")
         h.refresh()
         rows = [r for _, r in h.nonempty()]
-        assert any("❯2" in r and "review diff" in r for r in rows)
-        assert not any("❯1" in r for r in rows)  # 未聚焦行无 ❯
+        assert any(r.startswith("❯ ") and "review diff" in r for r in rows), rows
+        assert not any(r.startswith("❯ ") and "find auth code" in r
+                       for r in rows), "未聚焦行无 ❯"
 
     def test_read_unicode_char_parses_alt_digit(self):
         """管道级（无 TTY）：ESC+数字 → '\\x1b2' 两字节热键记号。"""
@@ -900,8 +956,10 @@ class TestDeckSelection:
         assert h.svc._fleet_selected == 2
         assert h.svc._focus == 0  # 仅选中，尚未进入
         rows = [r for _, r in h.nonempty()]
-        assert any("❯2" in r for r in rows), "选中代理应有 ❯ 标记"
-        assert not any("❯1" in r for r in rows)
+        assert any(r.startswith("❯ ") and "review diff" in r for r in rows), \
+            "选中代理应有 ❯ 标记"
+        assert not any(r.startswith("❯ ") and "find auth code" in r
+                       for r in rows)
 
     def test_down_cycles_selection(self, deterministic_live):
         h, mon = self._harness_two()  # v1 done、v2 running
@@ -927,7 +985,7 @@ class TestDeckSelection:
         assert h.svc._focus == 2
         assert h.svc._fleet_selected == 2  # 选择保留：❯ 标明当前条目
         text = "\n".join(r for _, r in h.nonempty())
-        assert "Agent 2: review diff" in text
+        assert "review diff" in text and "alt+0 back" in text
         assert "read_file" in text  # 该代理执行流可见
 
     def test_enter_on_main_entry_returns_to_main_view(self, deterministic_live):
@@ -941,7 +999,7 @@ class TestDeckSelection:
         h.refresh()
         assert h.svc._focus == 0
         text = "\n".join(r for _, r in h.nonempty())
-        assert "main answer" in text and "Agent 2:" not in text
+        assert "main answer" in text and "alt+0 back" not in text
 
     def test_up_cycles_selection_backward_through_main(
         self, deterministic_live
@@ -973,7 +1031,7 @@ class TestDeckSelection:
         h.refresh()
         assert h.svc._focus == 1
         text = "\n".join(r for _, r in h.nonempty())
-        assert "Agent 1: find auth code" in text
+        assert "find auth code" in text and "alt+0 back" in text
 
         h.svc._capture._hotkeys.append("\x1b[A")  # ↑ → 主视图
         h.refresh()
@@ -1023,7 +1081,7 @@ class TestDeckSelection:
         h.refresh()
         assert h.svc._focus == 0
         assert h.svc._fleet_selected == -1  # 未选择 → Enter 无效
-        assert "Agent 1:" not in "\n".join(r for _, r in h.nonempty())
+        assert "alt+0 back" not in "\n".join(r for _, r in h.nonempty())
 
     def test_selection_cleared_when_out_of_range(self, deterministic_live):
         h, mon = self._harness_two()
@@ -1112,8 +1170,17 @@ class TestEnterDetailEndToEnd:
             os.write(master, b"\x1b[B")  # ↓ → 选中运行中的子代理
             _time.sleep(0.5)
             screen1 = b"".join(out)
-            assert b"\xe2\x9d\xaf1" in screen1 or "❯1".encode() in screen1, (
-                "↓ 后甲板应出现 ❯1 选中标记"
+            deck = pyte.Screen(80, 24)
+            deck.set_mode(pyte.modes.LNM)
+            pyte.Stream(deck).feed(screen1.decode("utf-8", "replace"))
+            deck_lines = [
+                "".join(c.data for c in deck.buffer[y].values())
+                for y in range(24)
+            ]
+            assert any(ln.strip().startswith("❯ ") and "find auth code" in ln
+                       for ln in deck_lines), (
+                "↓ 后该子代理行应带 ❯ 标记（无编号），实际屏幕：\n"
+                + "\n".join(deck_lines)
             )
 
             os.write(master, b"\r")  # Enter → 进入详情
@@ -1137,7 +1204,7 @@ class TestEnterDetailEndToEnd:
             "".join(c.data for c in screen.buffer[y].values())
             for y in range(24)
         )
-        assert "Agent 1: find auth code" in text, (
+        assert "find auth code" in text and "alt+0 back" in text, (
             f"Enter 后应进入子代理详情视图，实际屏幕：\n{text}"
         )
         assert "grep" in text and "found 3 matching files" in text
@@ -1220,7 +1287,7 @@ class TestEnterDetailEndToEnd:
                 "".join(c.data for c in screen.buffer[y].values())
                 for y in range(24)
             )
-            assert "Agent 1: agent one" in text1, (
+            assert "agent one" in text1 and "alt+0 back" in text1, (
                 f"Ctrl+O 应进入第 1 个子代理详情：\n{text1}"
             )
             assert "child one output" in text1
@@ -1236,7 +1303,7 @@ class TestEnterDetailEndToEnd:
                 "".join(c.data for c in screen2.buffer[y].values())
                 for y in range(24)
             )
-            assert "Agent 2: agent two" in text2, (
+            assert "agent two" in text2 and "alt+0 back" in text2, (
                 f"Alt+2 应直选第 2 个子代理详情：\n{text2}"
             )
             assert "child two output" in text2
@@ -1351,6 +1418,42 @@ class TestPermissionBridge:
         task.cancel()
         await asyncio.sleep(0)
         assert h.svc._permission is None
+
+    async def test_details_render_as_readable_preview(self, deterministic_live):
+        """无 diff 的弹窗正文是参数预览（主体亮字 + 元信息小字），不是裸 JSON。
+
+        面板在框下，行数直接影响视口预算：主体恒 1 行、元信息最多 2 行，
+        面板不得无限长高（多出来的折叠成 "+N more"）。
+        """
+        from openx.ui._tool_preview import format_tool_preview
+
+        details = format_tool_preview(
+            "shell",
+            {"command": "npm test", "cwd": "openx/", "timeout": 60,
+             "run_in_background": True},
+        ).text()
+        h = Harness()
+        h.svc.start()
+        task = asyncio.ensure_future(h.svc.ask_permission_bridge(
+            "shell", "Executing shell commands", details=details,
+            args_summary="npm test"))
+        await asyncio.sleep(0)
+        h.refresh()
+
+        rows = h.nonempty()
+        frame_y = h.frame_row()
+        text = "\n".join(r for _, r in rows)
+        assert "$ npm test" in text                     # 命令原样成行
+        assert "cwd: openx/" in text and "timeout: 60s" in text
+        assert "+1 more" in text                        # 第 3 条元信息折叠
+        assert '"command"' not in text                  # 绝无 JSON 痕迹
+        # 预览三行都在框之下（不挤占上方正文）
+        y_preview = next(y for y, r in rows if "npm test" in r)
+        assert frame_y < y_preview
+
+        h.svc._capture._hotkeys.append("\r")
+        h.refresh()
+        assert await task == (True, False)
 
     async def test_executor_skips_pause_hooks_when_bridged(self, tmp_path):
         """桥接激活时 executor 不触发 pause 钩子（捕获线程供面板热键）。"""
@@ -1543,6 +1646,31 @@ class TestStructuredRender:
 
 
 class TestViewportBudget:
+    def test_merged_status_hands_the_row_back_to_the_body(self, deterministic_live):
+        """合并态：状态行让位后那一行**还给正文**，组高与旧排版全等。
+
+        状态行那一行算在静态 ``_VIEWPORT_RESERVE`` 里；合并后不再画它，所以
+        正文预算必须 +1（``reserve - _SPINNER_ROWS``）——否则整组会比不合并
+        时矮一行，一份 todos 的出现/消失就挪动整组高度（锚点漂移 = 贴底抖动
+        的老伤），那一行也白扔了。
+        """
+        def group_height(merged: bool) -> tuple[int, bool]:
+            h = Harness(todos=TODOS)
+            if not merged:
+                h.svc._status_paren = lambda: ""      # 旧排版：状态独立成行
+            h.svc.start()
+            # 不固化正文：整段留在易变尾，组高才由预算（而非已落盘行数）决定
+            h.svc._maybe_commit = lambda: None
+            h.svc.feed("word " * 3000)
+            _deck, _deck_h, status_merged = h.svc._deck_renderable([])
+            group = h.svc._build_renderable()
+            return len(h.svc._rich.render_lines(group, pad=False)), status_merged
+
+        merged_h, merged_flag = group_height(True)
+        plain_h, plain_flag = group_height(False)
+        assert merged_flag is True and plain_flag is False
+        assert merged_h == plain_h, (merged_h, plain_h)
+
     def test_latched_group_height_constant(self, deterministic_live):
         """latched 时整组高度与 deck 高度无关（光标锚点帧间稳定）。
 
@@ -1597,3 +1725,64 @@ class TestViewportBudget:
         deck_count = sum(1 for y, _ in ne if y > frame_y)
         assert deck_count <= max(0, 12 - 7 - 5) or deck_count <= 5
         assert max(y for y, _ in ne) < 12
+
+
+# ── 默认展开的文本操作块（diff 40 行）仍在视口预算内 ──────────────
+
+
+class TestExpandedDiffViewport:
+    """文本操作的 diff 默认展开到 ``DIFF_DEFAULT_LINES`` 行 → 视口预算照旧成立。
+
+    这是"默认展开"唯一可能伤到行内的地方：易变区多出最多 41 行；不按预算裁
+    就会把整组顶到视口底边，复活 Rich Live 的相对光标抖动（SDD §8）。断言用
+    整组渲染行数（与 ``_VIEWPORT_RESERVE`` 同一口径），而不是 pyte 屏幕末行
+    ——frame 之下的舰队面板会被误算成贴底。
+    """
+
+    @staticmethod
+    def _harness(rows: int) -> "Harness":
+        """建 Harness 并塞一条**已完成**的文本操作记录（diff 长 60+60 行）。
+
+        记录必须 ``start()`` **之后**追加：``start()`` 会重置 ``_segments``
+        （新回合清场），先塞就被清掉了。
+        """
+        from openx.services.streaming import _ToolRecord
+
+        h = Harness(rows=rows)
+        h.svc.start()
+        old = "\n".join(f"o{i}" for i in range(60)) + "\n"
+        new = "\n".join(f"n{i}" for i in range(60)) + "\n"
+        h.svc._segments.append(["tool", _ToolRecord(
+            name="write_file",
+            arguments='{"file_path": "big.py"}',
+            status="done",
+            output="Wrote 60 lines",
+            diff=("big.py", old, new),
+            op="update",
+        )])
+        return h
+
+    @pytest.mark.parametrize("rows", [12, 16, 24, 40])
+    def test_group_fits_viewport(self, deterministic_live, rows):
+        h = self._harness(rows)
+        h.refresh()
+        group_rows = len(h.svc._rich.render_lines(
+            h.svc._build_renderable(), pad=False))
+        # 整组恒低于视口底边（余量 ≥1 行）——这正是防贴底抖动的预算
+        assert group_rows <= rows - 1, (rows, group_rows)
+        # frame 仍在屏上，且屏上没有任何行掉到视口外
+        assert h.frame_row() < rows
+        assert max(y for y, _ in h.nonempty()) < rows
+
+    def test_tall_terminal_shows_whole_diff(self, deterministic_live):
+        """视口够高（40 行）：diff 默认额度内的行全部可读，不必按键。"""
+        from openx.ui._diff import DIFF_DEFAULT_LINES
+
+        h = self._harness(64)
+        h.refresh()
+        text = "\n".join(r for _, r in h.nonempty())
+        assert "update" in text and "write_file" in text
+        assert "- o38" in text, text        # 默认额度内的最后一条删除行
+        assert "- o39" not in text          # 第 40 条起被折
+        assert "… +" in text and "ctrl+t to expand" in text
+        assert f"- o{DIFF_DEFAULT_LINES - 1}" not in text

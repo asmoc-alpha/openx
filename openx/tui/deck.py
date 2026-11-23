@@ -11,17 +11,26 @@ widget。于是这里只切两刀：
 2. :class:`DeckView` / :class:`DetailView` —— **承载**：把行列表塞进 ``Static``，
    空则整块隐藏。高度是显式的（deck 行恒 ``no_wrap``，一行 ≡ 一行；详情正文
    反过来可折行、住在滚动容器里），不赌框架的 auto-height —— 与
-   ``tui/prompt.py::_sync_height`` 同纪律。
+   ``tui/prompt.py::_sync_height`` 同纪律。``DeckView`` 还能**点**：行 →
+   ``RowClicked`` 消息，Agents 行点了就切到那个子代理的详情（与 ``Ctrl+O``
+   等价，见 ``openx/tui/app.py``）。
 
 布局（对齐行内）：
 
 ```
 #transcript   （或 #detail —— 二者互斥，详情占据转录的位置）
 #plan-deck    Plan + Queue        ← 输入框之上、状态行之上，隔 1 空行
-#spinner      Thinking…/Answering…
+#spinner      Thinking…/Answering… ← 有计划时**让位**：状态并进 Plan 头行
 #prompt       输入行
 #agents-deck  Agents + 插件面板   ← 输入框之下
 ```
+
+"让位"是用户界面需求：Plan 面板一旦在场，状态（``Thinking…`` /
+``Answering…`` + 耗时 + ``esc to interrupt``）就写进 Plan 头行的括号里——
+它和那行计划说的是同一件事（"这一回合在干什么"），两处各写一遍只会让人
+去比对两条会不会不同步，还白占一行视口。``DeckSource.rows`` 的第四项回报
+这件事，:meth:`openx.tui.app.OpenXTui._tick_decks` 据此折叠 ``#spinner``。
+没有计划（或只有队列面板）时状态行照旧独立成行。
 
 三段可见性规则（与行内**故意不同**，理由见 ``docs/subsystems/tui.md``）：
 
@@ -42,20 +51,22 @@ from typing import Any, Callable, Optional, Sequence
 
 from rich.console import Group
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
+from textual.message import Message
 from textual.widgets import Static
 
 from ..ui._deck import (
-    deck_line, detail_body, detail_header, fleet_lines, plan_queue_lines,
-    plugin_lines,
+    current_task_label, deck_line, detail_body, detail_header, fleet_panel,
+    plan_queue, plugin_lines,
 )
 
-#: 舰队头行的操作提示（全屏）：``Ctrl+O`` 循环切换主视图与各子代理详情。
-#: 行内是 ``↓`` 选中 + ``↵`` 确认——同一块面板、不同按键，故提示文案按界面
-#: 传参（见 ``ui/_deck.fleet_lines`` 的 ``hints``）；前导空格与行内那份同源
-#: （``Agents (2)`` 与 ``·`` 之间必须隔开）。
-FLEET_HINT_TUI = " · ^O switch"
+#: 舰队头行的操作提示（全屏）：``Ctrl+O`` 循环切换主视图与各子代理详情，
+#: 或者**直接点那一行**。行内是 ``↓`` 选中 + ``↵`` 确认——同一块面板、不同
+#: 按键，故提示文案按界面传参（见 ``ui/_deck.fleet_panel`` 的 ``hints``）；
+#: 前导空格与行内那份同源（``Agents (2)`` 与 ``·`` 之间必须隔开）。
+FLEET_HINT_TUI = " · ^O or click to switch"
 #: 详情视图头行的操作提示（全屏）：``Ctrl+O`` 下一个、``alt+0`` 回主视图。
 DETAIL_HINT_TUI = "^O next · alt+0 main"
 
@@ -107,6 +118,7 @@ class DeckSource:
         stale: Optional[Callable[[], bool]] = None,
         fleet: Optional[Any] = None,
         panels: Optional[Any] = None,
+        request: str = "",
     ) -> None:
         #: ``() -> list[dict]``（``agent.todos`` 的只读投影）
         self._todos = todos
@@ -118,6 +130,9 @@ class DeckSource:
         self._fleet = fleet
         #: ``UiPanelCollector``（``.panels()``）；None = 无插件面板
         self._panels = panels
+        #: 本轮用户请求原文：Plan 头行的计划标题（``ui/_deck.plan_queue``
+        #: 的 ``goal``）。空串（旧调用方 / 演示）→ 头行不带标题。
+        self._request = request
 
     # ── 配置 ────────────────────────────────────────────────────
 
@@ -128,12 +143,19 @@ class DeckSource:
         stale: Optional[Callable[[], bool]] = None,
         fleet: Optional[Any] = None,
         panels: Optional[Any] = None,
+        request: str = "",
     ) -> None:
-        """接线/换线（每个回合 ``TuiStream`` 构造时调一次）。"""
+        """接线/换线（每个回合 ``TuiStream`` 构造时调一次）。
+
+        ``request`` 每回合重设：计划是**这一轮**请求的计划，标题跟着换；
+        计划面板本身跨轮留存（todos 在 ``agent`` 上），所以上一轮的计划会
+        顶着新标题直到模型重写清单——与 ``▲ stale`` 说的是同一件事。
+        """
         self._todos = todos
         self._stale = stale
         self._fleet = fleet
         self._panels = panels
+        self._request = request
 
     @property
     def attached(self) -> bool:
@@ -193,30 +215,52 @@ class DeckSource:
         turn_active: bool,
         queue: Sequence[str] = (),
         marked: int = -1,
-    ) -> tuple[list[Text], list[Text]]:
-        """``(上半行, 下半行)``。空列表 = 该 deck 隐藏（不占行）。
+        status: str = "",
+        width: int = 0,
+    ) -> tuple[list[Text], list[Text], dict[int, int], bool]:
+        """``(上半行, 下半行, 点击目标, 状态是否已上头行)``。空列表 = deck 隐藏。
+
+        ``点击目标`` 是**下半行**的 ``{行号: 要切到的视图}``（``0`` = 主回答，
+        ``i`` = 第 i 个子代理）；插件面板行不在里面（它们不是可切换的视图，
+        点了什么也不该发生）。行与目标由 :func:`ui._deck.fleet_panel` 一起
+        产出——"第几行属于谁"这个算术只有那一份。
 
         ``queue`` 由调用方给（app 从 ``console._input_queue`` 取）而不是
         ``DeckSource`` 自己持有：排队通道属于 ``Console``，这里不该再长一个
         对它的引用。``marked`` 同理——它是"当前在看哪个子代理"的界面状态
-        （0 = 主视图），由 app 持有并经 ``fleet_lines`` 的 ``❯`` 标记回显。
+        （0 = 主视图，位置语义），由 app 持有并经 ``fleet_panel`` 的 ``❯``
+        标记回显。
+
+        ``status``：进行中的状态段（``ui/_deck.status_paren`` 的产物）。
+        非空 → 并进 Plan 头行，返回的第四项为真：**状态行控件必须让位**
+        （同一件事说两遍，还白占一行）。``width``：量到的终端宽度，用于把头行
+        里的计划标题截到放得下（0 = 量不到 → 不截断）；标题永远先让位，
+        计数 / ``▲ stale`` / 状态段完整保留。
         """
         budget = deck_budget(height)
-        top = self._clamp(
-            plan_queue_lines(
-                self._todos_snapshot(), queue, budget=budget,
-                stale=self._stale_snapshot()),
-            budget)
+        todos = self._todos_snapshot()
+        top, status_merged = plan_queue(
+            todos, queue, budget=budget, stale=self._stale_snapshot(),
+            goal=self._request, status=status, width=width)
+        top = self._clamp(top, budget)
         bottom: list[Text] = []
+        targets: dict[int, int] = {}
         if turn_active:
-            bottom += fleet_lines(
+            bottom, targets = fleet_panel(
                 self._fleet_snapshot(), budget=budget, marked=marked,
-                hints=FLEET_HINT_TUI)
+                hints=FLEET_HINT_TUI,
+                # 主条目说的是"主代理现在在做什么"——与 Plan 面板进行中那
+                # 一行同一句话（同一个 current_task_label 判定）。
+                main_label=current_task_label(todos))
         # 插件面板与 Agents 共用**下半**那一个预算：两段加起来不超预算，
         # 否则"每段各自守规矩"合起来仍能把转录挤没。
         bottom += plugin_lines(
             self._panel_list(), budget=max(0, budget - len(bottom)))
-        return top, self._clamp(bottom, budget)
+        # 硬裁之后越界的行号不再存在：目标表同样收口（裁尾只会砍掉末尾，
+        # 这里按最终行数过滤一遍即可，免得点到一条已不在屏上的行）。
+        bottom = self._clamp(bottom, budget)
+        targets = {i: t for i, t in targets.items() if i < len(bottom)}
+        return top, bottom, targets, status_merged
 
     @staticmethod
     def _clamp(rows: list[Text], budget: int) -> list[Text]:
@@ -249,9 +293,29 @@ class DeckView(Static):
        mount 生效之前，容器会以空 visual 参与渲染（``render_strips``
        NoneType 崩溃，``run_test`` 下必现）。
     3. **不可聚焦**：点击 deck 绝不把焦点从输入行带走（同转录容器的纪律）。
+
+    第四个能力是**可点**：``set_rows`` 可顺带给一张 ``{行号: 目标}`` 表，
+    点中带目标的行就 ``post_message(RowClicked(...))``（Agents 行 → 切到那个
+    子代理的详情）。行号直接取鼠标事件的 ``y``——``#agents-deck`` 是
+    ``padding: 0``、行恒 ``no_wrap``、高度恒等于行数，所以"控件内第几行"就是
+    "第几条 deck 行"，不需要任何反算。
     """
 
     can_focus = False
+
+    class RowClicked(Message):
+        """deck 的某一行被点了。
+
+        ``deck``：控件 id（``agents-deck`` / ``plan-deck``）——同一套消息两个
+        deck 共用，调用方按 id 区分语义。``target``：那一行要切到的视图
+        （``0`` 主回答 / ``i`` 第 i 个子代理），由 :class:`DeckSource` 与行
+        一起产出。
+        """
+
+        def __init__(self, deck: str, target: int) -> None:
+            self.deck = deck
+            self.target = target
+            super().__init__()
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(Text(""), **kwargs)
@@ -261,8 +325,10 @@ class DeckView(Static):
         #: 上一次写入的行签名（内容没变就别写控件：5Hz 定时器下大部分
         #: 帧都是同一份内容，无意义的 ``update()`` 会触发重排）
         self._signature: tuple[str, ...] = ()
+        #: 行号 → 点击目标（空 = 整块不可点）
+        self._targets: dict[int, int] = {}
         # 出厂即隐藏：没有数据时连自己那 1 行（含 margin）都不该占——
-        # 静态 reserve 会白扔一行，正是行内 _DECK_SPINNER_GAP 记过的坑。
+        # 静态 reserve 会白扔一行，正是行内 _DECK_GAP 记过的坑。
         self.display = False
 
     @property
@@ -274,8 +340,18 @@ class DeckView(Static):
         """当前写入的行（只读副本；测试断言行内容用）。"""
         return list(self._rows)
 
-    def set_rows(self, rows: Sequence[Text]) -> bool:
-        """写入一段行。返回**是否发生了变化**（调用方据此决定是否跟滚动）。"""
+    def targets(self) -> dict[int, int]:
+        """当前的行 → 点击目标表（只读副本；测试断言用）。"""
+        return dict(self._targets)
+
+    def set_rows(self, rows: Sequence[Text],
+                 targets: Optional[dict[int, int]] = None) -> bool:
+        """写入一段行（可顺带一张点击目标表）。返回**是否发生了变化**。
+
+        目标表**先存再判签名**：签名只比文本，两件事在这里解耦——万一将来
+        出现"文本没变但目标变了"的帧，也不该继续用旧目标。
+        """
+        self._targets = dict(targets or {})
         signature = tuple(row.plain for row in rows)
         if signature == self._signature:
             return False
@@ -289,6 +365,17 @@ class DeckView(Static):
         self.styles.height = len(rows)
         self.update(Group(*rows))
         return True
+
+    def on_click(self, event: events.Click) -> None:
+        """点中带目标的行 → 上报（其余行静默）。**不动焦点**。
+
+        ``event.y`` 是控件内行号，见类 docstring 第 4 条。越界/无目标一律忽略
+        而不是"点哪儿都算第一个"：误点标题行不该跳进某个子代理。
+        """
+        target = self._targets.get(int(event.y))
+        if target is None:
+            return
+        self.post_message(self.RowClicked(self.id or "", target))
 
 
 class DetailView(VerticalScroll):

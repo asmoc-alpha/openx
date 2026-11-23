@@ -44,6 +44,7 @@ from ..kernel.audit.hooks import (
 from ..kernel.audit.guard import Adjudication, GateCall, Guard
 from ..permissions import PermissionRules
 from ..tools.base import Tool, ToolResult
+from ..ui._tool_preview import format_tool_preview
 from ..ui.console import Console
 
 
@@ -297,9 +298,10 @@ class ToolExecutor:
         传播，prepare 的兜底把它落成错误结果——绝不执行。
         """
         # 变更预览：write/edit 类工具实现 preview_diff → 弹窗渲染彩色
-        # unified diff（manual 模式的审批依据）。预览成功时 JSON 参数已
+        # unified diff（manual 模式的审批依据）。预览成功时参数预览已
         # 冗余（diff 含全部变更信息）→ 清空 details；预览 None（其他
-        # 工具 / 探测失败）→ 回退 JSON 参数展示。
+        # 工具 / 探测失败）→ 回退可读的参数预览（``ui/_tool_preview``：
+        # 「$ <command>」/路径 + 少量消歧小字，绝不打印裸 JSON）。
         args = call.args
         diff = None
         preview = getattr(call.tool, "preview_diff", None)
@@ -308,10 +310,7 @@ class ToolExecutor:
                 diff = preview(args)
             except Exception:
                 diff = None  # 预览绝不允许拖垮弹窗
-        details = (
-            "" if diff
-            else json.dumps(args, ensure_ascii=False, indent=2)[:500]
-        )
+        details = "" if diff else format_tool_preview(call.tool_name, args).text()
         # raw-mode stdin 上的弹窗绝不能并发：锁串行化。
         async with self._prompt_lock:
             # 流式期（console 注册了活动流式服务）：权限选择委托 Live

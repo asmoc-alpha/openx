@@ -28,7 +28,8 @@ from rich.table import Table
 from rich.text import Text
 
 from .._helpers import box_rounded, mask_key
-from .._style import DIM, PROMPT_STYLE
+from .._style import CHROME, DIM, PROMPT_STYLE
+from .._tool_preview import preview_text
 from .prompt import paste_aware_input
 
 # _raw_select 的取消哨兵：默认不启用（其他弹窗保持旧行为）；
@@ -211,8 +212,16 @@ class DialogsMixin:
                 except Exception:
                     pass
             if details:
+                # 参数预览：主体亮、小字 dim（``ui/_tool_preview`` 是唯一格式源，
+                # 全屏 TUI 的模态正文渲染的是同一份 Text）。框线走 chrome 灰，
+                # 与 print_file_diff 同款——审批弹窗里最响的永远是"要做什么"。
                 self._console.print(
-                    Panel(details[:500], title="Details", border_style=DIM)
+                    Panel(
+                        preview_text(details),
+                        title=tool_name,
+                        border_style=CHROME,
+                        box=box_rounded(),
+                    )
                 )
 
             # Build the menu. "Don't ask again" only makes sense when we have

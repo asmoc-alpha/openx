@@ -198,6 +198,47 @@ class TestStatusLine:
             assert line.display is False
             assert line.visual.plain.strip() == ""
 
+    async def test_collapsed_status_line_keeps_the_clock(self):
+        """让位给 Plan 头行：这一行不占视口，但标签与计时照旧维护。
+
+        头行括号里的文字（``ui/_deck.status_paren``）是从 :attr:`busy_state`
+        读的——折叠不是"没有状态"，只是"换个地方讲"；耗时要接着走，展开时
+        不能从一个错的起点重新计时。
+        """
+        app = OpenXTui()
+        async with app.run_test(size=(80, 24)) as pilot:
+            line = app.query_one("#spinner", StatusLine)
+            app.set_busy("Thinking…")
+            await pilot.pause()
+            first = line.busy_state
+            assert first is not None and first[0] == "Thinking…"
+
+            assert line.set_collapsed(True) is True
+            await pilot.pause()
+            assert line.display is False
+            assert line.busy_state is not None      # 状态仍在，只是不画
+            assert line.set_collapsed(True) is False, "幂等：无变化就不刷新"
+
+            label, elapsed = line.busy_state
+            assert label == "Thinking…" and elapsed >= first[1]
+
+            assert line.set_collapsed(False) is True
+            await pilot.pause()
+            assert line.display is True
+            assert "Thinking…" in line.visual.plain
+
+    async def test_collapsed_line_stays_hidden_while_idle(self):
+        """折叠与空闲是两件事：折叠态收到 ``None`` 后复位仍不显示。"""
+        app = OpenXTui()
+        async with app.run_test(size=(80, 24)) as pilot:
+            line = app.query_one("#spinner", StatusLine)
+            line.set_collapsed(True)
+            app.set_busy(None)
+            await pilot.pause()
+            assert line.set_collapsed(False) is True
+            await pilot.pause()
+            assert line.display is False, "没有回合在跑，复位也不该冒出一行"
+
 
 # ── 5. 代码高亮主题：与行内/Web 同源 ───────────────────────────────
 

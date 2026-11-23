@@ -30,6 +30,7 @@ from openx.config import OpenXConfig                                    # noqa: 
 from openx.kernel.reasoning.provider import StreamReasoning             # noqa: E402
 from openx.tui.app import OpenXTui, RichEntry                           # noqa: E402
 from openx.tui.blocks import (                                          # noqa: E402
+    GroupRecord,
     ThinkingBlock,
     ToolBlock,
     ToolGroupBlock,
@@ -618,6 +619,103 @@ class TestToolBlockDiff:
                        if ln.startswith("+")), rows
             assert any("dim" in style for ln, style in rows
                        if ln.startswith("---")), rows
+
+
+class TestToolBlockDefaultState:
+    """默认折叠态：文本操作**默认展开**，其余仍折叠；执行前不摆"未发生的 diff"。
+
+    为什么钉这一层：折叠是"看 diff 之前要先按一次键"的税，而变更本身就是用户
+    要看的东西。行内转录对位地默认展开 ``DIFF_DEFAULT_LINES``（40）行——同一个
+    变更在两个界面默认能看多少，只能有一个答案（见 ``ui/_diff.py``）。
+    """
+
+    async def test_text_op_block_opens_expanded(self):
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            tools = {"edit_file": _StubEdit()}
+            stream = TuiStream(_console(), app=app,
+                               tool_lookup=lambda name: tools.get(name))
+            stream.start()
+            stream.feed(ToolStartEvent(
+                name="edit_file", arguments='{"file_path": "/tmp/a.py", '
+                '"old_text": "1", "new_text": "2"}', call_id="c1"))
+            stream.feed(ToolResultEvent(name="edit_file", output="Replaced 1",
+                                       call_id="c1"))
+            await _settle(pilot)
+            block = list(app.query(ToolBlock))[0]
+            assert block.collapsed is False, "文本操作块必须默认展开"
+            assert "⎿" in block.body.visual.plain
+            assert "return 2" in block.body.visual.plain
+
+    async def test_running_text_op_body_is_not_the_diff(self):
+        """执行**前**探测到的 diff 不得摆上屏——那个变更还没发生。
+
+        与行内 ``_tool_renderables`` 的 running 早返回同一条纪律（那里只出
+        ``⎿ Running…`` 行），也与"失败后绝不展示未发生的 diff"是同一件事的
+        两面：默认展开后这条更松不得。
+        """
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            tools = {"edit_file": _StubEdit()}
+            stream = TuiStream(_console(), app=app,
+                               tool_lookup=lambda name: tools.get(name))
+            stream.start()
+            stream.feed(ToolStartEvent(
+                name="edit_file", arguments='{"file_path": "/tmp/a.py", '
+                '"old_text": "1", "new_text": "2"}', call_id="c1"))
+            await _settle(pilot)
+            block = list(app.query(ToolBlock))[0]
+            assert block.diff is not None     # 预览确已捕获
+            body = block.body.visual.plain
+            assert "⎿" not in body and "return 2" not in body
+            assert "running" in body.lower()
+
+    async def test_error_keeps_block_expanded_and_red(self):
+        """失败也不自动收起：折起来等于把失败原因藏掉。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            tools = {"edit_file": _StubEdit()}
+            stream = TuiStream(_console(), app=app,
+                               tool_lookup=lambda name: tools.get(name))
+            stream.start()
+            stream.feed(ToolStartEvent(
+                name="edit_file", arguments='{"file_path": "/tmp/a.py", '
+                '"old_text": "1", "new_text": "2"}', call_id="c1"))
+            stream.feed(ToolResultEvent(name="edit_file", output="permission denied",
+                                       is_error=True, call_id="c1"))
+            await _settle(pilot)
+            block = list(app.query(ToolBlock))[0]
+            assert block.collapsed is False
+            assert "permission denied" in block.body.visual.plain
+            assert "return 2" not in block.body.visual.plain
+
+    async def test_plain_tool_and_group_stay_collapsed(self):
+        """普通工具 / 聚合组不受影响：没有变更预览就没有"默认展开"的理由。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            plain = ToolBlock("read_file", "a.py")
+            group = ToolGroupBlock([GroupRecord(name="shell", summary="ls")])
+            app.write_widget(plain)
+            app.write_widget(group)
+            await _settle(pilot)
+            assert plain.collapsed is True
+            assert group.collapsed is True
+
+    async def test_explicit_collapsed_argument_wins(self):
+        """显式 ``collapsed=`` 优先于"文本操作默认展开"。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            block = ToolBlock("edit_file", "a.py",
+                              diff=("/tmp/a.py", "a\n", "b\n"), collapsed=True)
+            app.write_widget(block)
+            await _settle(pilot)
+            assert block.collapsed is True
+
+    def test_max_body_lines_matches_inline_default(self):
+        """全屏正文上限与行内 diff 默认额度同一个数（共享常量）。"""
+        from openx.ui._diff import DIFF_DEFAULT_LINES
+
+        assert ToolBlock.MAX_BODY_LINES == DIFF_DEFAULT_LINES
 
 
 class _StubEdit:

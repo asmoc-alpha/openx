@@ -159,6 +159,19 @@ class TestPermissionModal:
     async def test_body_without_diff_uses_details(self):
         assert "boom" in _render(permission_body("r", "boom", None, "monokai"))
 
+    async def test_body_without_diff_keeps_the_command_readable(self):
+        """无 diff（shell / MCP）：正文是参数预览——命令原样成行，不是 JSON。"""
+        from openx.ui._tool_preview import format_tool_preview
+
+        details = format_tool_preview(
+            "shell", {"command": "npm test", "cwd": "openx/"}
+        ).text()
+        rendered = _render(permission_body("Executing shell commands",
+                                           details, None, "monokai"))
+        assert "$ npm test" in rendered
+        assert "cwd: openx/" in rendered
+        assert '"command"' not in rendered
+
     async def test_status_line_says_waiting_then_restores(self):
         app = OpenXTui()
         async with app.run_test(size=(100, 34)) as pilot:

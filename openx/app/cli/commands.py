@@ -1283,6 +1283,8 @@ async def _cmd_image(agent, console, args):
         fleet=agent.fleet,
         panels=getattr(agent, "ui_panels", None),
         tool_lookup=lambda name: agent.tools.get(name),
+        # Plan 头行的计划标题：这轮请求就是那份计划在做的事
+        request=prompt,
     )
     display.start()
     async for chunk in agent.stream_run(user_content):
@@ -1328,6 +1330,8 @@ async def _cmd_clipboard(agent, console, args):
         fleet=agent.fleet,
         panels=getattr(agent, "ui_panels", None),
         tool_lookup=lambda name: agent.tools.get(name),
+        # Plan 头行的计划标题：这轮请求就是那份计划在做的事
+        request=question,
     )
     display.start()
     async for chunk in agent.stream_run(user_content):

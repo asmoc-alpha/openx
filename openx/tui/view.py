@@ -204,7 +204,8 @@ class StreamView:
             # 打断当前聚合 run（同 ``_grouped_segments`` 的连续性判定）。
             self._break_run()
         # ``diff`` 是执行前探测到的变更预览（文本操作才有）：工具块据此
-        # 渲染彩色 diff，与行内 ``record.diff`` 同一来源。
+        # 渲染彩色 diff，与行内 ``record.diff`` 同一来源。**默认折叠态由
+        # ToolBlock 自己依 diff 决议**（有预览 = 默认展开），这里不重复判。
         block = ToolBlock(event.name, event.summary, diff=event.diff)
         self._app.write_widget(block)
         self._blocks.append(block)
@@ -224,7 +225,24 @@ class StreamView:
             self._app.write_widget(block)
             self._blocks.append(block)
         block.set_result(event.output, is_error=event.is_error)
+        # 正文可能刚长出来（文本操作块默认**展开** → 最多四十行 diff 一次
+        # 落地）。挂载那一刻的贴底已经过时，不跟一下，diff 就长在视口下方。
+        self._follow_tail()
         self._maybe_fold(event, block)
+
+    def _follow_tail(self) -> None:
+        """贴底跟随（存在才调：测试替身 app 可能没有这个方法）。
+
+        语义完全沿用 app 的 ``follow_tail``：用户已上翻回看历史时不抢滚动
+        位置——跟随只在"本来就贴底"时生效。
+        """
+        follow = getattr(self._app, "follow_tail", None)
+        if follow is None:
+            return
+        try:
+            follow()
+        except Exception:
+            pass  # 滚动是锦上添花，绝不因它打断一回合
 
     def _maybe_fold(self, event: ToolFinished, block: ToolBlock) -> None:
         """一次完成事件后的折入判定（行内"每次渲染重算分组"的事件驱动对位）。

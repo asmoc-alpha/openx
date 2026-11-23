@@ -30,6 +30,21 @@ OpenX 是三级权限系统：
 
 批准询问时可以选择"不再询问"——规则会被存储，用 `/permissions` 管理（`/permissions rm <pattern>`、`/permissions clear`）。用 `--auto-approve` 或 `/auto-approve` 完全跳过询问。
 
+## 审批弹窗展示什么
+
+弹窗第一眼给出的是"到底要发生什么"，绝不是裸 JSON 参数：
+
+- **写入 / 编辑类工具**渲染语法高亮的 diff（路径、`+N −M`、具体改动行）。
+- **其余工具**渲染参数预览：一行亮字给出本体——`shell` 是 `$ <command>`，
+  文件类是路径，`grep` 是 pattern，MCP 是远端工具名——其后是最多两行 dim 的
+  `· key: value` 消歧小字（`· cwd: openx/`、`· timeout: 120s`、`· server: github`）。
+  更长的内容折叠成 `· … +N more`。
+- 未知工具（第三方插件工具、自定义 schema 的 MCP 服务）回退成每个参数一行
+  `key: value`——依然可读，依然不见 JSON。
+
+三处界面（行内弹窗、输入框下方的流式嵌板、全屏 TUI 模态）渲染的是**同一份**
+正文，所以在哪个界面批准，看到的东西都一样。
+
 ## 参见
 
 - [命令](commands.zh.md)——`/mode`、`/auto-approve`、`/permissions`

@@ -38,6 +38,20 @@ from rich.text import Text
 
 from ._style import GUTTER
 
+#: 文本操作 diff 的**默认**展示行数（两个界面共用一份）。
+#:
+#: 为什么是共享常量而不是各处一个数：全屏 ``tui/blocks.py`` 的正文上限与
+#: 行内 ``services/streaming.py`` 的 diff 折叠额度**必须是同一个数**——
+#: 同一个变更在两个界面里默认能看多少行，不该因为换了个界面就变（同
+#: ``diff_line_style`` / ``group_summary`` 的"跨界面只有一个答案"纪律）。
+#:
+#: 为什么是 40 而不是"全展开"：行内转录是 append-only scrollback，展开进
+#: scrollback 的行**收不回来**，默认就铺 200 行等于把一次大重构永久刷屏。
+#: 40 覆盖绝大多数小改动的完整 diff，更大的改动仍可按 Ctrl+T 走到硬上限
+#: （``services/streaming.py::_EXPAND_HARD_CAP``）——所以这是**默认额度**，
+#: 不是上限。
+DIFF_DEFAULT_LINES = 40
+
 # ── 扩展名 → pygments lexer 别名（多语言高亮表）────────────────────
 # 覆盖常见语言；未命中 → None（无语言高亮，仅 +/- 语义色）。
 EXT_LEXERS: dict[str, str] = {
@@ -271,11 +285,15 @@ def text_op_lines(
     diff: tuple[str, str, str],
     *,
     theme: str = "monokai",
-    max_lines: int = 12,
+    max_lines: int = DIFF_DEFAULT_LINES,
     more_hint: str = "",
     indent: str = "     ",
 ) -> list[Text]:
     """文本操作的变更块：``⎿ +A −D`` 统计行 + 语言高亮 diff 行。
+
+    ``max_lines`` 缺省取 :data:`DIFF_DEFAULT_LINES`——文本操作**默认展开**，
+    不按键也能看到完整的小改动；调用方要更宽/更窄的额度时显式传
+    （行内 Ctrl+T 全展开传 200，全屏正文上限也取同一个常量）。
 
     ``indent`` 由调用方给（行内的结果槽线缩进 5 空格；全屏工具块正文自己
     决定）。无内容变化 → 一行 ``(no content change)``。
@@ -512,6 +530,20 @@ if __name__ == "__main__":
         [r.plain for r in op_rows]
     assert text_op_lines(("m.py", "same\n", "same\n"))[-1].plain.strip() == \
         "(no content change)"
+
+    # 默认额度：文本操作**默认展开**到 DIFF_DEFAULT_LINES（不是 12、不是全展开）
+    assert DIFF_DEFAULT_LINES == 40, DIFF_DEFAULT_LINES
+    big_old = "\n".join(f"o{i}" for i in range(60))
+    big_new = "\n".join(f"n{i}" for i in range(60))
+    wide = text_op_lines(("big.py", big_old, big_new))
+    # 统计行 + DIFF_DEFAULT_LINES 行 diff + "… +N more lines" 尾行
+    assert len(wide) == 1 + DIFF_DEFAULT_LINES + 1, len(wide)
+    assert wide[-1].plain.strip() == f"… +{121 - DIFF_DEFAULT_LINES} more lines", \
+        wide[-1].plain
+    # 热键字样由调用方经 more_hint 并入（行内只在易变期给）
+    hinted = text_op_lines(("big.py", big_old, big_new),
+                           more_hint=" (ctrl+t to expand)")
+    assert hinted[-1].plain.endswith("(ctrl+t to expand)"), hinted[-1].plain
 
     # 线上 kind：与 diff_line_style 同一判定
     assert diff_line_kind("+x") == "add"

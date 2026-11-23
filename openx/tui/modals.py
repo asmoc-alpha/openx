@@ -40,6 +40,7 @@ from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
 from ..ui._style import DIM
+from ..ui._tool_preview import preview_text
 from .prompt import PromptEditor
 
 #: 多选时的勾选标记（与单选的高亮区分：勾是"选中了"，高亮是"光标在这"）
@@ -263,10 +264,14 @@ def plan_body(plan: str, limit: int = 40) -> Any:
 def permission_body(
     reason: str, details: str, diff: Optional[tuple[str, str, str]], theme: str
 ) -> Any:
-    """权限弹窗正文：原因 + diff 预览（或 details 面板）。
+    """权限弹窗正文：原因 + diff 预览（或参数预览）。
 
     复用行内实现的多语言高亮 diff（``ui/_diff.render_diff_lines``）——审批
     时看清"到底要改什么"是这条弹窗存在的理由，压缩成一行摘要会把它废掉。
+
+    无 diff（shell / MCP / 插件工具）时渲染 ``ui/_tool_preview.preview_text``
+    ——与行内弹窗**同一份** Text：主体亮（``$ <command>`` / 路径 / pattern）、
+    元信息 dim，不再是过去那坨 dim 的裸 JSON。
     """
     from ..ui._diff import diff_stat, render_diff_lines
 
@@ -286,7 +291,8 @@ def permission_body(
         except Exception:
             pass  # 渲染失败不许拖垮审批本身
     elif details:
-        parts.append(Text("\n" + details[:500], style=DIM))
+        parts.append(Text(""))
+        parts.append(preview_text(details))
     if not parts:
         return Text("")
     from rich.console import Group
