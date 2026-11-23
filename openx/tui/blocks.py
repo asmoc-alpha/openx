@@ -51,11 +51,23 @@ from ..ui._style import (
     USER_BANNER_TEXT,
     spin_glyph,
 )
+from .frozen import FrozenEntry
 
 #: thinking 正文的样式：纯 dim 文本（行内实现同款）
 THINKING_STYLE = DIM
 #: 折叠时标题栏右侧的操作提示（Textual 用 ▸/▼ 表示折叠态，此处补语义）
 BODY_CLASS = "block-body"
+
+
+def _as_text(value: Any) -> Text:
+    """标题值 → ``Text``（冻结用）。
+
+    活块的标题两种形态都有：``ToolBlock`` 一直给 ``Text``（模型参数里的
+    ``[/]`` 不许被当 markup 解析），``ThinkingBlock`` 给的是普通字符串。
+    冻结行必须落在同一个类型上——所以这里只做"字面转换"，绝不
+    ``from_markup``：``summary`` 一类是模型给的内容，解析它迟早会炸。
+    """
+    return value if isinstance(value, Text) else Text(str(value))
 
 
 def markdown_answer(text: str, theme: str = "monokai") -> Markdown:
@@ -80,7 +92,7 @@ class ThinkingBlock(Collapsible):
     def __init__(self, *, collapsed: bool = True, **kwargs) -> None:
         super().__init__(
             Static(Text("", style=THINKING_STYLE), classes=BODY_CLASS),
-            title=f"{MARK_PENDING} Thinking…",
+            title=Text(f"{MARK_PENDING} Thinking…"),
             collapsed=collapsed,
             classes="thinking-block",
             **kwargs,
@@ -114,11 +126,17 @@ class ThinkingBlock(Collapsible):
     def on_mount(self) -> None:
         self._sync_body()
 
+    def _body_rows(self) -> list[Text]:
+        """正文行（活块与冻结块**同一份**）。
+
+        纯文本 + dim：**绝不**过 Markdown（围栏/反引号会被重排乱）。
+        """
+        return [Text(self._buffer.rstrip("\n"), style=THINKING_STYLE)]
+
     def _sync_body(self) -> None:
         body = self._body_or_none()
         if body is not None:
-            # 纯文本 + dim：**绝不**过 Markdown（围栏/反引号会被重排乱）
-            body.update(Text(self._buffer.rstrip("\n"), style=THINKING_STYLE))
+            body.update(Text("\n").join(self._body_rows()))
 
     def feed(self, token: str) -> None:
         """追加推理 token（幂等安全：空串直接忽略）。"""
@@ -130,7 +148,16 @@ class ThinkingBlock(Collapsible):
     def freeze(self, elapsed: float) -> None:
         """推理阶段结束：标题改为 ``● Thought for Ns``（静态，不带滴答计时）。"""
         self._frozen = True
-        self.title = f"{MARK_INFO} Thought for {fmt_duration(elapsed)}"
+        self.title = Text(f"{MARK_INFO} Thought for {fmt_duration(elapsed)}")
+
+    def freeze_entry(self) -> FrozenEntry:
+        """→ 冻结条目（转录封顶时用，见 ``openx/tui/frozen.py``）。"""
+        return FrozenEntry(
+            kind="thinking",
+            title=_as_text(self.title),
+            body=self._body_rows() if self._buffer else [],
+            collapsed=self.collapsed,
+        )
 
 
 class ToolBlock(Collapsible):
@@ -278,6 +305,20 @@ class ToolBlock(Collapsible):
         self.title = self._make_title(self._status)
         self._sync_body()
 
+    def freeze_entry(self) -> FrozenEntry:
+        """→ 冻结条目（转录封顶时用，见 ``openx/tui/frozen.py``）。
+
+        标题与正文都直接复用活块那一份（``_make_title`` / ``_body_rows``）：
+        三态配色、彩色 diff、截断额度全在同一个函数里，冻结后看到的东西与
+        冻结前逐列一致。
+        """
+        return FrozenEntry(
+            kind="tool",
+            title=_as_text(self.title),
+            body=self._body_rows(),
+            collapsed=self.collapsed,
+        )
+
 
 @dataclass
 class GroupRecord:
@@ -383,6 +424,15 @@ class ToolGroupBlock(Collapsible):
                 rows.append(Text.assemble((prefix, DIM), ln))
         return rows
 
+    def freeze_entry(self) -> FrozenEntry:
+        """→ 冻结条目（转录封顶时用，见 ``openx/tui/frozen.py``）。"""
+        return FrozenEntry(
+            kind="group",
+            title=_as_text(self.title),
+            body=self._body_rows(),
+            collapsed=self.collapsed,
+        )
+
 
 class UserMessage(Static):
     """用户回合的横幅块：深石板底 + 暖白字 + bold cyan ``❯``。
@@ -422,7 +472,18 @@ class UserMessage(Static):
         body = Text()
         body.append("❯ ", style=ACCENT_BOLD)
         body.append(text, style=USER_BANNER_TEXT)
+        self._body = body
         super().__init__(body, classes="user-message", **kwargs)
+
+    def freeze_entry(self) -> FrozenEntry:
+        """→ 冻结条目（转录封顶时用，见 ``openx/tui/frozen.py``）。
+
+        **横幅也要冻**：每回合一个横幅，不冻的话"冻结旧控件"只是把正文藏起
+        来、横幅照样一回合长一个，控件数还是无界（实测 120 回合时 120 个
+        横幅留在活窗口里）。冻结版由 ``_Banner`` 重画通栏色块——行内与全屏
+        都用 ``USER_BANNER_BG`` 这一个来源。
+        """
+        return FrozenEntry(kind="banner", renderable=self._body)
 
 
 class StatusLine(Static):

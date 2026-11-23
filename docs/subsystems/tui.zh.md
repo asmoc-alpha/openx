@@ -228,6 +228,57 @@ text/tool 交替——否则新文本会被拼进旧 Markdown、把工具块埋�
 流式期回车**排队**而不是立刻发送：行进 `console._input_queue`——行内 REPL 本
 就在每轮之间弹的那个通道——转录同时回显 `↳ queued: …`，让用户看见排了什么。
 
+## 长会话：活窗口与冻结块
+
+以前聊得越久越卡。根因不在我们的绘制代码，在 Textual：每次滚动都会置
+`Compositor._full_map_invalidated`，紧接着的 `_set_dirty → self.size →
+find_widget` 会把**整棵控件树**重排一遍（`_arrange_root`，逐 widget 递归、
+纯 Python，约 10 µs/个）。一个回合约 18 个 widget——单是一个 `Collapsible`
+就占四个（容器、标题、`Contents`、正文 `Static`）——所以每步滚动的成本随转录
+线性增长。用 `run_test(120×40)` 给 `_arrange_root` 计时（每步滚动恰好两次
+调用）实测：
+
+| 回合 | 树里的 widget | 每步滚动排版 |
+|---|---|---|
+| 5   | 113  | 0.8 ms |
+| 20  | 383  | 2.5 ms |
+| 60  | 1103 | 6.4 ms |
+| 120 | 2183 | 22.0 ms |
+
+修法是给**控件数**封顶，不是给内容封顶：活窗口之外的**已结束回合冻结成静态
+Rich 行**（`openx/tui/frozen.py`）。一个 `FrozenChunk` 承载至多
+`FREEZE_CHUNK` = 32 个原控件（≈2 回合），所以活控件一旦越过
+`FREEZE_SOFT_LIMIT` = 220 就回落到 `FREEZE_TARGET` = 150；新回合在结束前始终
+是活的（水位线 `_freeze_upto` 只在没有回合在跑时前移）。同一基准改后：120 回合
+→ 473 个 widget / 每步 1.5–2.5 ms，400 回合 → 383 个 widget / 每步 1.9 ms
+——**封顶而不是继续涨**。
+
+冻结块**不允许**长得跟冻结前不一样。`FrozenEntry` 带走活块原本的那份材料：
+`RichEntry` 保留源 renderable（Markdown 不重新解析），块保留标题 `Text`、正文行
+（`_body_rows()`，与画活块正文的是同一个函数，所以三态配色与 diff 配色逐格
+相同）以及折叠态。缩进一律走 `rich.padding.Padding`，**绝不用** `Text.pad_left`：
+活块的缩进来自容器 padding，折行的续行同样带缩进，而 `pad_left` 只缩进首行——
+这差一列的错位正是端到端整屏 diff 抓到的第一处不一致。用户横幅由 `_Banner`
+重画成真正的通栏色块（Rich `Text` 的背景只覆盖文字占的单元格），左边留 1 列
+内距、窄屏照旧折行，折出来的每一行也铺满。`tests/tui/test_frozen.py` 用
+**整屏逐行 diff**（冻结前 vs 冻结后，零差异）把这一点钉住。
+
+什么情况下会冻结：只动水位线左边的内容、只在视图跟随尾部时、绝不碰还在长的
+块。取舍（用户拍板）：冻结块靠**鼠标点**展开/收起（chunk 用渲染时量出的
+`rowmap` 把行号映射到条目，宽度变化即重建），不再进 `Tab` 焦点链；`Ctrl+R` /
+`Ctrl+T` 仍然覆盖到它们（`expand_all` / `toggle_thinking`），且 `Ctrl+T` 的
+"任一折叠 → 全展开"判据把冻结条目算进来——否则在活块里找不到可展开的，按下去
+就像坏了。`/clear` 连冻结块一起清。
+
+跟随尾部是框架的活，不是我们的：`FollowTail`（`openx/tui/deck.py`，转录与子代理
+详情共用）在 mount 时调 `Widget.anchor()`，新内容在**布局那一拍**落到底部（那
+时几何量最新）；任何 `scroll_to`（滚轮、按键、程序化）都会解除锚定，用户滚回
+底部时 `_check_anchor` 自己恢复。旧实现在调用时量
+`max_scroll_y - scroll_y`，而 `mount` 是延后的——于是量出"满屏距离"，判定
+"用户在回看历史"，**然后再也不跟了**（实测 `scroll_y` 卡在 33，而
+`max_scroll_y` 涨到 475）。`app._pin_tail()` 仍会立刻滚一次（一批内容不必等一个
+布局周期），刷新后再确认一次。
+
 ## 输入行
 
 输入行是 `PromptEditor`（`openx/tui/prompt.py`），`TextArea` 的子类，不是
@@ -450,6 +501,17 @@ renderable、选项表）——加第四种弹窗不该需要写第三个屏。
 `●` 选项列（选中行亮粗、其余 dim）→ 尾部 `(↑/↓ to choose, …)` 提示行，
 没有卡片、边框与盒子。
 
+**问题能滚，选项不动。** 标题与正文一起住在 `#modal-body`（不可聚焦的
+`VerticalScroll`）里，选项表与提示行在它**外面**。`ask_user` 的问题是**标题**
+（没有 body），所以过去一个 30 行的问题会被渲染成 32 行的静态标题，把选项顶到
+24 行终端的第 37 行——屏幕外，而且什么都滚不动：指针底下没有可滚动的东西，
+`PgUp`/`PgDn` 也没绑。高度按这次弹窗现算（`ChoiceScreen._fit`）：屏幕的 80%
+减去选项行数减去提示行，于是矮终端上先收缩的是问题区，`●` 列表始终可见。
+`PgUp`/`PgDn` 是 priority 绑定（焦点在选项表上，而它没有可翻的东西），滚轮
+按指针位置派发、不需要焦点。**只在真的能滚时**，提示行尾部才多出
+`· PgUp/PgDn to scroll`（`_sync_hint`，布局后与 resize 时各刷一次）——没东西
+可滚还提示按键，只会让人怀疑自己按错了。
+
 **工具侧接线零改动。** `Console.ask_permission` 先看 `_tui`，命中就转交
 `app.ask_permission`；`ask_user` / `confirm_plan` 走**异步优先**入口
 （`ask_user_question_async` / `confirm_plan_async`）——`tools/console_dialog.py`
@@ -501,9 +563,10 @@ renderable、选项表）——加第四种弹窗不该需要写第三个屏。
 | `Tab` / `Shift+Tab` | slash 菜单开着：应用候选；关着：在块标题与输入行之间移动焦点 |
 | `Esc` | 打断当前回合（空闲时无动作）；收起 slash 菜单；关掉当前弹窗 |
 
-弹窗内：`↑`/`↓` 移动、`space` 勾选（仅多选）、`Enter` 确认、`Esc` 按最保守的
-答案取消。弹窗里的自由输入行是**同一个** `PromptEditor`，所以 `Ctrl+J` 换行、
-框随内容长高——多行答案与 `/skill add` 的 instructions 都在一个弹窗里写完。
+弹窗内：`↑`/`↓` 移动、`space` 勾选（仅多选）、`PgUp`/`PgDn` 翻长问题/长计划
+正文、`Enter` 确认、`Esc` 按最保守的答案取消。弹窗里的自由输入行是**同一个**
+`PromptEditor`，所以 `Ctrl+J` 换行、框随内容长高——多行答案与 `/skill add`
+的 instructions 都在一个弹窗里写完。
 
 点击块标题栏即可切换折叠；滚轮滚动转录，回看历史时视图不再追底。**没有
 滚动条**——两个滚动容器都是 `scrollbar-size-vertical: 0`。终端滚动条是一列
@@ -531,12 +594,22 @@ renderable、选项表）——加第四种弹窗不该需要写第三个屏。
   头行只写真正做得到的动作。
 - 长答案流式期按 10Hz 重渲 Markdown；慢终端上的超长答案因此比行内的逐行固化
   路径更重。
+- **冻结块的折叠只有鼠标一条路。** 滚动成本靠"把已结束回合冻成静态块"封顶
+  （见[长会话](#长会话活窗口与冻结块)）；一个 chunk 是一个 `Static`，所以里面
+  的块点得开，但不在 `Tab` 焦点链上。`Ctrl+R` / `Ctrl+T` 仍然覆盖得到。要让它们
+  可聚焦，就得把 widget 留着——而那正是被省掉的成本。
 
 ## 测试
 
 `tests/tui/test_spike.py` 钉住承重行为：点标题栏与 Enter 切换、`Ctrl+T`、
 thinking 保持纯文本、工具结果三态、`Static` 里的 Rich/Markdown/数学保真度、
 sink 投递、attach/detach，以及 `ask()` 契约（返回提交的文本，退出时为 `None`）。
+
+`tests/tui/test_frozen.py` 钉住活窗口的封顶：60 回合后控件数不再增长、一个回合
+折成恰好一个 `FrozenChunk`、回合进行中绝不冻结、旧内容（横幅/答案/工具输出）
+仍可读到、折叠条目的正文留在条目里、点击切的是被点中的那一条（含 resize 重建
+`rowmap` 之后）、`Ctrl+R`/`Ctrl+T` 覆盖到冻结条目、`/clear` 连块一起清，以及
+**整屏逐行完全一致**（冻结前 vs 冻结后）。
 
 `tests/tui/test_streaming.py` 用**真实事件对象**（`StreamReasoning` /
 `ToolStartEvent` / `ToolResultEvent`）驱动管线：答案分段、并行同名按 `call_id`

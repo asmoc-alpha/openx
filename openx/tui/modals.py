@@ -28,10 +28,12 @@ screen 背景透明，转录在弹窗后面照常可见；内容通栏左对齐�
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any, ClassVar, Optional
 
 from rich.markdown import Markdown
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
@@ -49,13 +51,27 @@ _UNCHECKED = "·"
 _OTHER = "__other__"
 _OTHER_LABEL = "Other (type your own)"
 
+#: 选项表的行数上限（与 CSS 的 ``max-height: 14`` 同值——`_fit` 要用它算
+#: 给标题+正文留多少行，两处必须是同一个数）
+_OPTIONS_MAX_ROWS = 14
+#: 提示行占的行数（1 行文本 + ``padding: 1 0 0 0`` 的 1 行上距）
+_HINT_ROWS = 2
+#: 内容可滚时补在提示行尾的按键提示（不可滚时不出现：没东西可滚还提示
+#: 按键，只会让人怀疑自己按错了）
+_SCROLL_HINT = " · PgUp/PgDn to scroll"
+
 
 class _BodyScroll(VerticalScroll):
-    """弹窗正文的滚动容器 —— **不可聚焦**（同主转录，见 ``tui/app.py``）。
+    """弹窗上方的滚动区（标题 + 正文）—— **不可聚焦**（同主转录）。
 
-    正文常是超长 diff 预览；点它一下（选段文字）若把焦点从选项表抢走，
-    ``Enter`` 就不再确认、弹窗半死。关掉可聚焦性，点击只是无效操作，
-    ``Esc``/``Enter`` 照常落在屏与选项表上。
+    正文常是超长 diff 预览，``ask_user`` 的问题更是**标题**（没有 body）：
+    三十行的问题以前按"一行亮字标题"渲染，直接把选项顶到屏幕外，而且滚不
+    动——标题不在任何滚动容器里。现在标题与正文同住这一个滚动区，选项表与
+    提示行留在它外面，于是**选项永远可见**，问题再长也能滚。
+
+    点击它（选段文字）不该把焦点从选项表抢走，否则 ``Enter`` 就不再确认、
+    弹窗半死。关掉可聚焦性，点击只是无效操作，``Esc``/``Enter`` 照常落在屏
+    与选项表上；滚轮按指针位置派发，不需要焦点，照旧能滚。
     """
 
     can_focus = False
@@ -70,9 +86,13 @@ class ChoiceScreen(ModalScreen[Any]):
 
     #: space 勾选（只在多选屏有意义）。priority：``OptionList`` 不绑 space，
     #: 但 ``Screen`` 的普通绑定在焦点落在子控件时不会触发，故显式提权。
+    #: ``PgUp``/``PgDn`` 同理提权：焦点在选项表上，翻页键必须落到标题+正文
+    #: 那个滚动区（选项表自己只有 ≤5 行，没有可翻的东西）。
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "cancel", "取消", show=False, priority=True),
         Binding("space", "toggle", "勾选", show=False, priority=True),
+        Binding("pageup", "scroll_body(-1)", "内容上翻", show=False, priority=True),
+        Binding("pagedown", "scroll_body(1)", "内容下翻", show=False, priority=True),
     ]
 
     def __init__(
@@ -104,10 +124,13 @@ class ChoiceScreen(ModalScreen[Any]):
         # 行内菜单样式：标题一行亮字（非粗体大标题）、选项表裸列、
         # 尾部 "(↑/↓ to choose, …)" 提示行——没有边框卡片，没有底色块。
         with Vertical(id="modal-card"):
-            yield Static(Text(self._title_text, style="bold white"),
-                         id="modal-title")
-            if self._body is not None:
-                with _BodyScroll(id="modal-body"):
+            # **标题也住进滚动区**：``ask_user`` 的问题是标题（没有 body），
+            # 长问题以前既滚不动、又会把选项表顶出屏幕。滚动区之外的只有
+            # 选项表与提示行——它们必须永远看得见。
+            with _BodyScroll(id="modal-body"):
+                yield Static(Text(self._title_text, style="bold white"),
+                             id="modal-title")
+                if self._body is not None:
                     yield Static(self._body, id="modal-body-text")
             yield OptionList(
                 *[
@@ -124,6 +147,59 @@ class ChoiceScreen(ModalScreen[Any]):
             options.highlighted = self._default_index
         options.focus()
         self._sync_cursor(options)
+        # 尺寸要等首帧布局之后才真：``on_mount`` 里读到的是 0
+        self.call_after_refresh(self._fit)
+
+    def on_resize(self, event: events.Resize) -> None:
+        """窗口变了重新算一次滚动区高度（矮终端上让标题先让位）。"""
+        self._fit()
+
+    # ── 滚动区高度（矮终端上让标题先让位，选项永不被顶出屏幕）──────
+
+    def _fit(self) -> None:
+        """按当前屏幕高度给 ``#modal-body`` 定 ``max-height``。
+
+        为什么要在 Python 里算而不是写死 CSS：要保证的是"选项表 + 提示行
+        一定在屏幕内"。卡片整体有 ``max-height: 80%``，但 80% 里塞多少给
+        标题+正文取决于**这次弹窗有几个选项**——一条 CSS 常量说不出来。
+        """
+        if not self.is_mounted:
+            return
+        try:
+            body = self.query_one("#modal-body", _BodyScroll)
+            screen_height = self.size.height or self.app.size.height or 24
+        except Exception:
+            return
+        available = max(8, int(screen_height * 0.8))
+        options_rows = min(len(self._options), _OPTIONS_MAX_ROWS)
+        # 3 = 提示行 2 行 + 滚动区自身的 1 行下距（``padding: 0 0 1 0``）
+        spare = available - options_rows - _HINT_ROWS - 1
+        with contextlib.suppress(Exception):
+            body.styles.max_height = max(3, spare)
+        self.call_after_refresh(self._sync_hint)
+
+    def _sync_hint(self) -> None:
+        """可滚时才在提示行尾补 ``PgUp/PgDn``——没东西可滚就别提按键。"""
+        try:
+            scrollable = self.query_one("#modal-body", _BodyScroll).max_scroll_y > 0
+            hint = self.query_one("#modal-hint", Static)
+        except Exception:
+            return        # 屏已收：迟到的 refresh 不该炸
+        text = self._hint + (_SCROLL_HINT if scrollable else "")
+        with contextlib.suppress(Exception):
+            hint.update(Text(text, style=DIM))
+
+    def action_scroll_body(self, direction: Any) -> None:
+        """``PgUp``/``PgDn``：翻标题+正文那个滚动区（选项表照旧只被 ↑/↓ 用）。"""
+        try:
+            body = self.query_one("#modal-body", _BodyScroll)
+        except Exception:
+            return
+        if int(direction) < 0:
+            body.scroll_page_up(animate=False)
+        else:
+            body.scroll_page_down(animate=False)
+        self.call_after_refresh(self._sync_hint)
 
     def on_option_list_option_highlighted(
         self, event: OptionList.OptionHighlighted

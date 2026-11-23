@@ -655,3 +655,112 @@ class TestScreenDetails:
             assert app.focused is options, "点正文不得抢走选项表的焦点"
             await pilot.press("enter")
             assert await asyncio.wait_for(task, 5) == (True, False)
+
+
+# ── 8. 长内容可滚（选项永不被顶出屏幕）────────────────────────────
+
+
+_LONG_QUESTION = "这个目录该怎么清理？\n" + "\n".join(
+    f"第 {i} 行：需要说明背景与约束条件" for i in range(30)
+)
+
+
+class TestLongContentScrolls:
+    """``ask_user`` 的问题是**标题**（没有 body），长问题以前既滚不动、又把
+    选项表顶到屏幕外（实测 24 行屏上选项落在 y=37）。现在标题与正文同住
+    ``#modal-body``，选项表与提示行在滚动区外面。"""
+
+    async def test_long_question_keeps_options_on_screen(self):
+        app = OpenXTui()
+        async with app.run_test(size=(100, 24)) as pilot:
+            task = asyncio.create_task(app.ask_question(_LONG_QUESTION, [
+                {"label": "A"}, {"label": "B"}, {"label": "C"}, {"label": "D"},
+            ]))
+            await _settle(pilot)
+            screen = _modal(app)
+            options = screen.query_one("#modal-options")
+            hint = screen.query_one("#modal-hint")
+            assert options.region.bottom <= app.size.height, (
+                f"选项被顶出屏幕（bottom={options.region.bottom}）")
+            assert hint.region.bottom <= app.size.height, "提示行被顶出屏幕"
+            assert options.size.height > 0 and hint.size.height > 0
+            await pilot.press("escape")
+            await asyncio.wait_for(task, 5)
+
+    async def test_paging_keys_scroll_the_question(self):
+        app = OpenXTui()
+        async with app.run_test(size=(100, 24)) as pilot:
+            task = asyncio.create_task(app.ask_question(_LONG_QUESTION, [
+                {"label": "A"}, {"label": "B"},
+            ]))
+            await _settle(pilot)
+            body = _modal(app).query_one("#modal-body")
+            assert body.max_scroll_y > 0, "本用例要真的滚得动"
+            await pilot.press("pagedown")
+            await pilot.pause()
+            down = body.scroll_y
+            assert down > 0, "PgDn 必须翻标题+正文"
+            await pilot.press("pageup")
+            await pilot.pause()
+            assert body.scroll_y < down, "PgUp 必须翻回去"
+            # 焦点仍在选项表：翻页不该顺手把选择也换了
+            assert app.focused is _modal(app).query_one("#modal-options")
+            await pilot.press("escape")
+            await asyncio.wait_for(task, 5)
+
+    async def test_mouse_wheel_scrolls_the_question(self):
+        from textual import events
+
+        app = OpenXTui()
+        async with app.run_test(size=(100, 24)) as pilot:
+            task = asyncio.create_task(app.ask_question(_LONG_QUESTION, [
+                {"label": "A"}, {"label": "B"},
+            ]))
+            await _settle(pilot)
+            body = _modal(app).query_one("#modal-body")
+            await pilot._post_mouse_events(
+                [events.MouseScrollDown], "#modal-body", offset=(2, 1))
+            await pilot.pause()
+            assert body.scroll_y > 0, "滚轮必须能滚长问题"
+            await pilot.press("escape")
+            await asyncio.wait_for(task, 5)
+
+    async def test_hint_mentions_paging_only_when_scrollable(self):
+        app = OpenXTui()
+        async with app.run_test(size=(100, 24)) as pilot:
+            # 短问题：没东西可滚 → 不该提按键
+            short = asyncio.create_task(app.ask_question("选哪个？", [
+                {"label": "A"}, {"label": "B"},
+            ]))
+            await _settle(pilot)
+            hint = _modal(app).query_one("#modal-hint").visual.plain
+            assert "PgUp" not in hint, f"不可滚就别提按键：{hint!r}"
+            await pilot.press("escape")
+            await asyncio.wait_for(short, 5)
+
+        app = OpenXTui()
+        async with app.run_test(size=(100, 24)) as pilot:
+            task = asyncio.create_task(app.ask_question(_LONG_QUESTION, [
+                {"label": "A"}, {"label": "B"},
+            ]))
+            await _settle(pilot)
+            hint = _modal(app).query_one("#modal-hint").visual.plain
+            assert "PgUp/PgDn" in hint, f"可滚时必须告诉用户怎么滚：{hint!r}"
+            await pilot.press("escape")
+            await asyncio.wait_for(task, 5)
+
+    async def test_short_terminal_shrinks_the_question_not_the_options(self):
+        """矮终端（16 行）：让问题区收缩，选项与提示行必须还在屏幕内。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 16)) as pilot:
+            task = asyncio.create_task(app.ask_question(_LONG_QUESTION, [
+                {"label": "A"}, {"label": "B"}, {"label": "C"}, {"label": "D"},
+            ]))
+            await _settle(pilot)
+            screen = _modal(app)
+            body = screen.query_one("#modal-body")
+            assert body.size.height >= 3, "问题区至少要看得见几行"
+            assert screen.query_one("#modal-options").region.bottom <= 16
+            assert screen.query_one("#modal-hint").region.bottom <= 16
+            await pilot.press("escape")
+            await asyncio.wait_for(task, 5)

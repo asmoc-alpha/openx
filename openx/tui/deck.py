@@ -378,7 +378,47 @@ class DeckView(Static):
         self.post_message(self.RowClicked(self.id or "", target))
 
 
-class DetailView(VerticalScroll):
+class FollowTail(VerticalScroll):
+    """会「贴底跟随」的滚动容器（转录与子代理详情共用）。
+
+    **为什么要专门做一层**：``mount`` 是消息化的（真正挂上是下一个消息处理），
+    ``scroll_end`` 又是 ``call_after_refresh`` 之后才取 ``max_scroll_y``。
+    于是"内容刚挂上、布局还没跟上"的那一拍里 ``max_scroll_y`` 还是旧值——
+    拿它去算"离底多远"，得数是满屏高，据此判定"用户已上翻、别打断"，
+    **然后再也不跟了**。实测（120×40 终端、30 回合）：``scroll_y`` 卡在 33
+    不动，而 ``max_scroll_y`` 一路涨到 475——用户看到的是"输出还在来，视野却
+    停在很早以前"。
+
+    **不要自己算距离**：Textual 自带一套锚定机制，正好是这件事——
+    ``Widget.anchor()`` 让容器在**布局那一拍**（几何量最新的时候）把滚动位置
+    拉到底；任何一次 ``scroll_to``（滚轮、键盘、程序化）都会
+    ``release_anchor()`` 解除它；用户再滚回底部时 ``_check_anchor`` 自己恢复。
+    自己维护"要不要跟"的布尔量只会和它打架（试过：位置状态位会被"贴底到旧
+    的 max"误读成用户接管）。
+
+    所以这里的职责只剩两件：开机即锚定，以及给 app 一个**读得懂的**判断面
+    :attr:`following`（"现在还在跟吗"）。
+    """
+
+    can_focus = False
+
+    def on_mount(self) -> None:
+        # 锚定：新内容落地时自动贴底（直到用户自己滚开）
+        self.anchor()
+
+    @property
+    def following(self) -> bool:
+        """是否仍在贴底跟随（锚定着且没被任何滚动动作解除）。
+
+        ``_anchored`` / ``_anchor_released`` 是 Textual 锚定机制的内部状态
+        （``textual>=8,<9``）：没有公开的只读查询，而"跟随与否"正是我们要
+        对外暴露的唯一事实。``anchor()`` 之后每次 ``scroll_to`` 都会置
+        ``_anchor_released``，滚回底部时 ``_check_anchor`` 复位。
+        """
+        return bool(self._anchored) and not self._anchor_released
+
+
+class DetailView(FollowTail):
     """子代理详情视图：**占据转录的位置**，跑 `Ctrl+O` 时换上来。
 
     行内实现把详情塞进 ``Live`` 的正文槽（``_focus > 0`` 时不画易变正文）；
@@ -396,8 +436,6 @@ class DetailView(VerticalScroll):
 
     与转录容器同样 ``can_focus = False``：点详情不该把焦点从输入行带走。
     """
-
-    can_focus = False
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -480,5 +518,6 @@ __all__ = [
     "DeckSource",
     "DeckView",
     "DetailView",
+    "FollowTail",
     "deck_budget",
 ]

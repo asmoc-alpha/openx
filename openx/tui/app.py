@@ -61,7 +61,8 @@ from textual.widgets import Static
 from ..ui._deck import status_paren
 from ..ui._style import ACCENT, spin_glyph
 from .blocks import StatusLine, ThinkingBlock, UserMessage
-from .deck import DeckSource, DeckView, DetailView
+from .deck import DeckSource, DeckView, DetailView, FollowTail
+from .frozen import FrozenChunk, FrozenEntry, entries_from
 from .history import PromptHistory
 from .modals import (
     _OTHER,
@@ -121,9 +122,13 @@ class RichEntry(Static):
             self.source = source
         super().update(source, **kwargs)
 
+    def freeze_entry(self) -> FrozenEntry:
+        """→ 冻结条目：**源对象原样带走**（Markdown 不重排、不重新解析）。"""
+        return FrozenEntry(kind="entry", renderable=self.source)
 
-class Transcript(VerticalScroll):
-    """转录滚动容器 —— **不可聚焦**（``can_focus = False``）。
+
+class Transcript(FollowTail):
+    """转录滚动容器 —— **不可聚焦**（继承 :class:`FollowTail` 的 ``can_focus = False``）。
 
     Textual 的可滚动容器默认可聚焦（为了键盘滚动）。但聊天界面里点一下
     转录（想选段文字，或纯属肌肉记忆）就会把焦点从输入行抢到 ``#transcript``
@@ -131,9 +136,10 @@ class Transcript(VerticalScroll):
     用户表现为"无法输入"；而且回看历史是滚轮的事（事件按指针位置派发，
     不需要焦点），键盘滚动在这里没有意义。整体关掉可聚焦性，输入行永不
     因点击失焦。
-    """
 
-    can_focus = False
+    贴底跟随的状态位（:attr:`FollowTail.following`）也住在这里：谁在跟、
+    谁被用户手动接管，是**容器**自己的事。
+    """
 
 
 class OpenXTui(App[None]):
@@ -275,10 +281,16 @@ class OpenXTui(App[None]):
         text-style: bold;
         padding: 0 0 1 0;
     }
+    /* 弹窗的滚动区（标题 + 正文）：**选项表与提示行在它外面**，所以问题 /
+       计划 / diff 再长也只是这块自己滚，选项永远看得见。高度上限默认 16 行，
+       运行期由 ``ChoiceScreen._fit`` 按屏幕高度与选项数重算（矮终端上先让
+       标题让位）。滚动条不画：行内菜单没有滚动条，全屏这边也不该突然长出
+       一条来。 */
     #modal-body {
         height: auto;
         max-height: 16;
         padding: 0 0 1 0;
+        scrollbar-size-vertical: 0;
     }
     /* 选项表：裸列。行内菜单选中行 = ``● label``（cyan 圆点 + 亮白字），
        其余 = ``  label`` dim。OptionList 默认的反白高亮块与边框全数剥掉。 */
@@ -373,6 +385,15 @@ class OpenXTui(App[None]):
     #: deck 刷新间隔（秒）：与行内 ``Live`` 的 5Hz 同节拍——deck 里的转帧、
     #: 子代理耗时、插件面板（``refresh_hz`` 默认 5）都按这个节奏走。
     DECK_INTERVAL = 0.2
+    #: 转录「活控件」软上限：超过就把**最旧的已完成回合**冻成静态块。
+    #: 数量来自实测：Textual 每次滚动会整树重排一次（见 ``tui/frozen.py``
+    #: 的表），200 个控件上下是每步 ~2ms 的量级，再往下就开始能感觉到。
+    FREEZE_SOFT_LIMIT = 220
+    #: 冻结后回落到的目标（留出余量：否则每写一行都要再冻一次）
+    FREEZE_TARGET = 150
+    #: 每个冻结块装多少个原控件（≈2 回合）。块太大则点一次展开要重渲更多行，
+    #: 太小则块数本身又把控件数带回去。
+    FREEZE_CHUNK = 32
 
     def __init__(self, *, demo: bool = False, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -393,6 +414,15 @@ class OpenXTui(App[None]):
         self._busy = False
         self._busy_label: Optional[str] = None
         self._sink: Optional[TuiSink] = None
+        #: 冻结水位线：**已结束**回合的边界（``#transcript`` 的子控件数）。
+        #: 只有它左边的控件允许被冻结——右边的属于正在长的回合，动它就是把
+        #: 流式渲染的活块抽走（见 :meth:`_maybe_freeze`）。
+        self._freeze_upto = 0
+        #: 已经交给冻结块、但 ``remove()`` 还没生效的控件。``remove()`` 是
+        #: **消息化**的（下一个消息处理才真正摘掉），所以紧接着的一拍仍会在
+        #: ``children`` 里看到它们——不认这一笔就会把同一段内容冻第二遍，
+        #: 屏幕上凭空多出一份历史。
+        self._freezing: set[Any] = set()
         #: 视图管线：**只**在 :meth:`_drain` 里被调用（单一消费者）
         self._view = StreamView(self)
         #: ``Console`` 引用（排队输入要写回 ``console._input_queue``）
@@ -477,7 +507,7 @@ class OpenXTui(App[None]):
         entry = RichEntry(renderable)
         if not self._tui_closed:
             self._transcript.mount(entry)
-            self._scroll_to_end()
+            self._pin_tail()
         return entry
 
     def write_widget(self, widget: Any, before: Any = None) -> None:
@@ -494,7 +524,7 @@ class OpenXTui(App[None]):
             self._transcript.mount(widget, before=before)
         else:
             self._transcript.mount(widget)
-        self._scroll_to_end()
+        self._pin_tail()
 
     def print_sent_message(self, text: str) -> None:
         """用户回合横幅（``Console.print_sent_message`` 的 TUI 后端）。
@@ -507,7 +537,7 @@ class OpenXTui(App[None]):
         if self._tui_closed:
             return
         self._transcript.mount(UserMessage(text))
-        self._scroll_to_end()
+        self._pin_tail()
 
     @property
     def _transcript(self) -> VerticalScroll:
@@ -519,6 +549,10 @@ class OpenXTui(App[None]):
         先流式事件（块/答案/状态），后普通输出——同一拍里两者的时间顺序
         就是各自入队顺序，跨通道的相对顺序不保证，但流式回合期间另一路
         基本只有零散打印，肉眼不可辨。
+
+        同一拍里普通输出**一次挂完再滚一次**：``mount()`` 每次都要过一遍
+        消息队列与布局，逐条挂 + 逐条贴底是白烧的（一次回合里 answer /
+        done_line / note 常常同拍到达）。
 
         ``_closed`` 早退：定时器可能在 app 卸载之后仍被投递一次（控件树
         已拆），此时任何 ``query``/``mount`` 都会抛。
@@ -534,9 +568,111 @@ class OpenXTui(App[None]):
             self._view.apply(event)
         items = [item for item in self.sink_queue.drain() if not _is_blank(item)]
         if items:
-            for renderable in items:
-                self._transcript.mount(RichEntry(renderable))
-            self._scroll_to_end()
+            self._transcript.mount(*[RichEntry(renderable) for renderable in items])
+            self._pin_tail()
+        # 水位线只在**没有回合在跑**时前移：回合结束那一拍之后，它左边的一切
+        # 都已经是"不再变化的内容"，可以安全地冻成静态块。控件树已拆（收摊后
+        # 的迟到一拍）时直接跳过——封顶是优化，不该从退出路径上炸出来。
+        with contextlib.suppress(Exception):
+            children = list(self._transcript.children)
+            if not self._stream_active:
+                self._freeze_upto = len(children)
+            self._maybe_freeze(children)
+
+    # ── 转录封顶（旧回合冻结）───────────────────────────────────
+
+    def _maybe_freeze(self, children: Optional[list[Any]] = None) -> None:
+        """活控件超过软上限 → 把最旧的已完成回合冻成静态块（见 ``tui/frozen.py``）。
+
+        为什么必须封顶：Textual 每次滚动都会把**整棵控件树**重排一遍，成本
+        ∝ 转录里的 widget 总数，而转录每回合要长出约 18 个。不封顶就是
+        "聊得越久越卡"，且没有任何节流手段能救（那是框架的重排，不是我们
+        的重绘）。
+
+        三条纪律：
+
+        1. **只冻水位线左边的**（已结束的回合）。正在长的回合里有块会被
+           ``StreamView`` 继续 ``feed``/``absorb``，抽走它等于把流式渲染废掉；
+        2. **只在贴底时冻**。用户正在上翻回看历史时釜底抽薪会让视口跳一下，
+           这一拍先跳过——等他回到底部自然会冻（期间的增量只是几十个控件，
+           不构成卡顿）；
+        3. **没有 ``freeze_entry`` 的控件不动它的段落**。用户横幅是有
+           ``freeze_entry`` 的（不冻它，一回合一个横幅，控件数照样无界——实测
+           120 回合留下 120 个活横幅），这条是给以后可能插进来的"不好冻"的
+           控件留的边界：它天然是段落分界，跨过它另起一块。
+        """
+        if self._tui_closed:
+            return
+        if children is None:
+            children = list(self._transcript.children)
+        total = len(children)
+        if total < self.FREEZE_SOFT_LIMIT:
+            return
+        try:
+            # 用户正在上翻回看时不动手：釜底抽薪会让视口跳一下。判据用
+            # ``following``（锚定着、没被任何滚动动作接管），**不用**
+            # ``is_vertical_scroll_end``——内容不满一屏时锚定会把 ``scroll_y``
+            # 设成负数，那个判据在"根本不需要滚"的情况下反而是 False。
+            if not getattr(self._transcript, "following", True):
+                return
+        except Exception:
+            return   # 布局未就绪（首帧）：下一拍再说
+
+        limit = min(self._freeze_upto, total)
+        remaining = total
+        pending = self._freezing & set(children)   # 上一拍已冻、还没摘掉的
+        self._freezing = pending
+        runs: list[list[Any]] = []
+        run: list[Any] = []
+
+        def flush() -> None:
+            nonlocal remaining, run
+            if run:
+                runs.append(run)
+                remaining -= len(run) - 1   # N 个控件 → 1 个冻结块
+                run = []
+
+        for child in children[:limit]:
+            if remaining <= self.FREEZE_TARGET:
+                break
+            if child in pending:
+                continue        # 已冻过（``remove()`` 尚未生效），别再冻一遍
+            if not hasattr(child, "freeze_entry"):
+                flush()          # 横幅：不冻，但它是天然的段落边界
+                continue
+            run.append(child)
+            if len(run) >= self.FREEZE_CHUNK:
+                flush()
+        flush()
+        if not runs:
+            return
+        self._freeze_runs(runs)
+
+    def _freeze_runs(self, runs: list[list[Any]]) -> None:
+        """把若干段控件换成 :class:`FrozenChunk`（挂与摘在同一个消息处理里）。
+
+        顺序与 ``ToolGroupBlock`` 折入同一条纪律：先 ``mount(chunk,
+        before=run[0])`` 再逐个 ``remove()``——一次布局生效，中间不闪。
+        """
+        if self._tui_closed:
+            return
+        for run in runs:
+            entries = entries_from(run)
+            if not entries:
+                continue
+            try:
+                self._transcript.mount(FrozenChunk(entries), before=run[0])
+            except Exception:
+                continue   # 控件已被别处摘掉（`/clear` 撞上冻结拍）：跳过
+            for widget in run:
+                # 记账先于 remove()：摘除是消息化的，下一拍仍会看到它们
+                self._freezing.add(widget)
+                try:
+                    widget.remove()
+                except Exception:
+                    pass
+        # 挂进来的块要等下一帧才量得出高度：跟一次、下一帧再确认一次
+        self._pin_tail()
 
     def _active_scroller(self) -> VerticalScroll:
         """当前"看得见"的滚动面：详情开着就是它，否则是转录。
@@ -556,21 +692,38 @@ class OpenXTui(App[None]):
     def follow_tail(self) -> None:
         """贴底跟随（``StreamView`` 在工具块正文增长后用）。
 
-        薄壳：行为与 :meth:`_scroll_to_end` **完全相同**——用户已上翻回看
-        历史时不抢滚动位置，只在本来就贴底时跟随。单独开一个公开名字，是
-        为了不让 ``tui/view.py`` 去碰 app 的私有方法（那条路以后要重命名时
-        不该连累两处）。
+        薄壳：行为与 :meth:`_pin_tail` **完全相同**——用户已上翻回看历史时
+        不抢滚动位置，只在本来就贴底时跟随。单独开一个公开名字，是为了不让
+        ``tui/view.py`` 去碰 app 的私有方法（那条路以后要重命名时不该连累
+        两处）。
+        """
+        self._pin_tail()
+
+    def _pin_tail(self) -> None:
+        """挂完内容后贴底：**这一拍跟一次，下一帧再确认一次**。
+
+        两段都必要：``mount`` 是消息化的（真正挂上是下一个消息处理），
+        ``scroll_end`` 内部又是 ``call_after_refresh`` 才取 ``max_scroll_y``。
+        只叫一次的话，这一批内容的最后一块量不到——表现为"输出结束了，
+        最后一行还在屏幕外"，且因为之后没人再来滚，它会一直待在外面。
         """
         self._scroll_to_end()
+        with contextlib.suppress(Exception):
+            self.call_after_refresh(self._scroll_to_end)
 
     def _scroll_to_end(self) -> None:
-        """贴底跟随；用户回看历史时不抢滚动位置。"""
+        """贴底跟随；用户回看历史时不抢滚动位置。
+
+        真正的"跟随"由容器自己的锚定机制负责（``FollowTail``：布局那一拍贴底，
+        用户一滚就解除），这里只是给**刚挂上的这批内容**补一次立即贴底——不然
+        最后一块要等下一个布局周期才进视野。判据是
+        :attr:`FollowTail.following`，不是"量一下离底多远"（后者在 mount 与
+        layout 之间必然读出满屏距离，旧的实现据此就再也不跟了）。
+        """
         try:
             scroller = self._active_scroller()
-            offset = getattr(scroller, "scroll_offset", None)
-            max_y = getattr(scroller, "max_scroll_y", 0)
-            if offset is not None and max_y - offset.y > 2:
-                return  # 用户已上翻：不打断
+            if not getattr(scroller, "following", True):
+                return   # 用户已上翻：不打断
             scroller.scroll_end(animate=False)
         except Exception:
             pass  # 布局未就绪（首帧）→ 下一拍再贴底
@@ -921,6 +1074,10 @@ class OpenXTui(App[None]):
             return
         with contextlib.suppress(Exception):
             self._transcript.remove_children()
+        # 冻结记账跟着一起清：``_freezing`` 里留着已摘控件的引用，不清就会
+        # 一直攥着旧 widget（以及它们的内容）不放。
+        self._freezing.clear()
+        self._freeze_upto = 0
 
     async def ask_plan(self, plan: str = "") -> bool:
         """计划审批 → 是否执行。取消/关闭 = ``False``（不执行，fail-closed）。"""
@@ -1010,17 +1167,26 @@ class OpenXTui(App[None]):
         blocks = list(self.query(ThinkingBlock))
         for block in blocks:
             block.collapsed = not block.collapsed
+        # 冻结块里的旧推理块也跟着走：``Ctrl+R`` 说的是"推理折叠"，不是
+        # "还在线上的推理折叠"——换过窗口的推理不该突然按不动。
+        for chunk in self.query(FrozenChunk):
+            chunk.toggle_thinking()
 
     def action_toggle_all(self) -> None:
         from textual.widgets import Collapsible
 
         blocks = list(self.query(Collapsible))
-        if not blocks:
+        chunks = list(self.query(FrozenChunk))
+        # 「任一折叠 → 全展开」的判据必须把冻结条目算进来：只看活块的话，
+        # 旧历史里还有折着的块时按一下会"以为已经全展开"又折一遍。
+        folded = [b.collapsed for b in blocks] + [c.any_collapsed for c in chunks]
+        if not folded:
             return
-        # 任一折叠 → 全展开；否则全折叠（一次键切换两种全量态）
-        expand = any(b.collapsed for b in blocks)
+        expand = any(folded)
         for block in blocks:
             block.collapsed = not expand
+        for chunk in chunks:
+            chunk.expand_all(expand)
 
     # ── 舰队导航（Ctrl+O / Alt+0..9）───────────────────────────────
 

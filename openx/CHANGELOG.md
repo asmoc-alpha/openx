@@ -4,6 +4,79 @@ All notable changes to OpenX. One `## <version> — <title>` section per release
 newest first; parsed at runtime by `openx/changelog.py` into the startup panel
 and `/release-notes`.
 
+## 0.1.43 — The transcript stops getting heavier, and a long question can be read
+
+- **Scrolling no longer costs more the longer you talk.** The cause was not our
+  drawing code, it was Textual's: every scroll invalidates the compositor's full
+  map, and the next `_set_dirty → self.size → find_widget` re-arranges the **whole
+  widget tree** (`_arrange_root`, recursive Python, ~10 µs per widget). A turn
+  costs about eighteen widgets — a `Collapsible` alone is four — so the per-scroll
+  cost grew linearly with the transcript. Measured under `run_test(120×40)` with a
+  timer around `_arrange_root` (exactly two calls per scroll step): 5 turns →
+  113 widgets / 0.8 ms, 20 → 383 / 2.5 ms, 60 → 1103 / 6.4 ms, 120 → 2183 /
+  22.0 ms. The cap is now on **widgets**, not on content: finished turns outside
+  the live window are frozen into static Rich lines (`openx/tui/frozen.py`). One
+  `FrozenChunk` carries up to `FREEZE_CHUNK` = 32 former widgets (≈ two turns), so
+  `FREEZE_SOFT_LIMIT` = 220 live widgets fall back to `FREEZE_TARGET` = 150 once
+  crossed. Same benchmark after: 120 turns → 473 widgets / 1.5–2.5 ms, and 400
+  turns → 383 / 1.9 ms: **it plateaus instead of growing**. Nothing is ever frozen
+  while a turn is running — `StreamView` owns the blocks that are still growing,
+  and the watermark `_freeze_upto` only moves between turns.
+- **A frozen turn looks exactly like a live one.** `FrozenEntry` keeps the material
+  the block already had — a `RichEntry` keeps its source renderable (Markdown is
+  not re-parsed), blocks keep their title `Text`, their `body` rows (the same
+  `_body_rows()` that draws the live body, so state and diff colors match cell for
+  cell) and their collapsed flag, and a collapsed body stays inside the entry so
+  opening it later still shows the output. Indentation goes through
+  `rich.padding.Padding` and **never** `Text.pad_left`: the live indent is
+  container padding, so wrapped continuation lines are indented too, while
+  `pad_left` indents only the first line — that off-by-one column was the first
+  difference an end-to-end screen diff found. The user banner is redrawn by
+  `_Banner` as a genuinely full-width slab (Rich paints a background only under
+  the cells it occupies), one space in from the left, wrapped — and every wrapped
+  row filled — at narrow widths. `tests/tui/test_frozen.py` pins all of it by
+  diffing the **whole screen** before and after a freeze and requiring zero
+  differing lines. The user banners had to be frozen too: one per turn, so leaving
+  them live kept the widget count unbounded (120 turns → 120 banners) even after
+  everything else was frozen.
+- **Following the tail is the framework's job, and it was broken.** The old
+  `_scroll_to_end` measured `max_scroll_y - scroll_y` at call time, but `mount` is
+  message-deferred and `scroll_end` resolves after refresh — so in the beat
+  between "content mounted" and "layout caught up" it read a full-screen distance,
+  concluded "the user is reading history", and stopped following **for good**.
+  Measured: `scroll_y` stuck at 33 while `max_scroll_y` climbed to 475 — output
+  kept arriving and the view stayed where it was early in the turn. `FollowTail`
+  (transcript and subagent detail view both) now calls `Widget.anchor()` on mount,
+  so new content lands at the bottom during layout, when the geometry is current;
+  any `scroll_to` releases the anchor and `_check_anchor` restores it when the user
+  scrolls back down. `_pin_tail()` still scrolls once immediately and once after
+  refresh, so a batch does not wait a layout cycle. The freeze path also gates on
+  `following` rather than `is_vertical_scroll_end` — with the anchor on, content
+  shorter than the viewport sits at a negative `scroll_y`, and that predicate is
+  False precisely when nothing needs to scroll.
+- **A long question can now be read, and the options never leave the screen.**
+  `ask_user`'s question is the *title* (there is no body), and the title lived
+  outside any scroll container: a 30-line question rendered as a 32-row static
+  title, pushed the option list to row 37 of a 24-row terminal, and nothing could
+  scroll it — the wheel had no scrollable under the pointer and `PgUp`/`PgDn` were
+  unbound. Title and body now share `#modal-body` (`VerticalScroll`, still
+  non-focusable so a click cannot steal focus from the option list), with the
+  options and the hint line outside it. `ChoiceScreen._fit` computes the region's
+  `max-height` per dialog — 80 % of the screen minus the option rows minus the
+  hint — so a short terminal shrinks the *question* first and the `●` list stays
+  visible. `PgUp`/`PgDn` are priority bindings (focus is on the option list, which
+  has nothing to page) and the wheel keeps working by pointer position. The hint
+  line grows a `· PgUp/PgDn to scroll` tail only when the region actually scrolls:
+  advertising keys with nothing to scroll just makes people doubt themselves.
+- **The trade, stated plainly.** A frozen chunk is one `Static`, so its blocks
+  expand and collapse by **click**, not by `Tab` + `Enter` — they are out of the
+  focus chain, because keeping them focusable means keeping the widgets, which is
+  the cost being avoided. `Ctrl+R` and `Ctrl+T` still reach them (`toggle_thinking`,
+  `expand_all`), and `Ctrl+T`'s "any collapsed → expand all" test now counts frozen
+  entries — otherwise it would find nothing collapsed among the live blocks and
+  look broken. `/clear` drops the chunks and their bookkeeping with everything
+  else.
+
 ## 0.1.42 — The plan says what it is for, and the picker stops counting
 
 - **The Plan header now carries the turn's request and the turn's state, so the

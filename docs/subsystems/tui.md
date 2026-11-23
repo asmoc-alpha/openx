@@ -272,6 +272,67 @@ Enter during a turn **queues** the message instead of sending it: it goes into
 `console._input_queue`, the channel the inline REPL already drains between turns,
 and the transcript echoes `↳ queued: …` so the user sees what is waiting.
 
+## Long transcripts: the live window and frozen chunks
+
+A long chat used to get slower the longer it ran. The cause is in Textual, not in
+our drawing code: every scroll sets `Compositor._full_map_invalidated`, and the
+very next `_set_dirty → self.size → find_widget` rebuilds the **whole widget
+tree** (`_arrange_root`, ~10 µs per widget, all in Python). A turn costs about 18
+widgets — a `Collapsible` alone is four (container, title, `Contents`, body
+`Static`) — so the cost per scroll step grew with the transcript. Measured with
+`run_test(120×40)` and a timer around `_arrange_root` (exactly two calls per
+scroll step):
+
+| turns | widgets in the tree | arrange per scroll step |
+|---|---|---|
+| 5   | 113  | 0.8 ms |
+| 20  | 383  | 2.5 ms |
+| 60  | 1103 | 6.4 ms |
+| 120 | 2183 | 22.0 ms |
+
+The fix is a cap on the widget count, not on content: **finished turns outside the
+live window are frozen into static Rich lines** (`openx/tui/frozen.py`). One
+`FrozenChunk` carries up to `FREEZE_CHUNK` = 32 former widgets (≈ 2 turns), so
+`FREEZE_SOFT_LIMIT` = 220 live widgets fall back to `FREEZE_TARGET` = 150 once
+crossed (`StreamView` keeps every new turn live until it ends — the watermark
+`_freeze_upto` only moves while no turn is running). Same benchmark after the
+change: 120 turns → 473 widgets / 1.5–2.5 ms per step, and 400 turns → 383
+widgets / 1.9 ms — **it plateaus instead of growing**.
+
+What a frozen chunk is *not* allowed to be is a different-looking transcript.
+`FrozenEntry` keeps the same material the live block had — `RichEntry` keeps its
+source renderable (Markdown is not re-parsed), blocks keep their title `Text`,
+their `body` rows (`_body_rows()`, the same function that draws the live body, so
+state colors and diff colors are identical) and their collapsed flag. Indentation
+goes through `rich.padding.Padding`, **never** `Text.pad_left`: the live block's
+indent is container padding, so wrapped continuation lines are indented too, while
+`pad_left` only indents the first line — that off-by-one column was the first
+difference an end-to-end screen diff caught. The user banner is redrawn by
+`_Banner` as a genuinely full-width color slab (Rich `Text` with a background only
+paints the cells it occupies), one space in from the left, wrapped at narrow
+widths. `tests/tui/test_frozen.py` pins this by diffing the **whole screen**
+before and after a freeze and requiring zero differing lines.
+
+Freezing only touches content left of the watermark, only while the view is
+following the tail, and it never touches a block that is still growing. The trade
+the user chose: frozen blocks expand/collapse by **mouse click** (the chunk maps
+row → entry from a `rowmap` measured at render time, rebuilt on resize), not by
+`Tab` + `Enter`; `Ctrl+R` / `Ctrl+T` still reach them (`expand_all`,
+`toggle_thinking`), and `Ctrl+T`'s "any collapsed → expand all" test counts frozen
+entries — otherwise it would find nothing to expand among the live blocks and look
+broken. `/clear` drops the chunks along with everything else.
+
+Following the tail is the framework's job, not ours: `FollowTail`
+(`openx/tui/deck.py`, shared by the transcript and the subagent detail view) calls
+`Widget.anchor()` on mount, so new content lands at the bottom *during layout*,
+when the geometry is current; any `scroll_to` (wheel, keys, programmatic) releases
+the anchor and `_check_anchor` restores it when the user comes back down. The
+previous implementation measured `max_scroll_y - scroll_y` at call time, and
+`mount` is deferred — so it read a full-screen distance, concluded "the user is
+reading history", and stopped following **forever** (measured: `scroll_y` stuck at
+33 while `max_scroll_y` climbed to 475). `app._pin_tail()` still scrolls once
+immediately (so a batch does not wait a layout cycle) and once after refresh.
+
 ## The input line
 
 The input line is `PromptEditor` (`openx/tui/prompt.py`), a `TextArea` subclass,
@@ -547,6 +608,21 @@ content is a full-width, flush-left column docked to the bottom — bold title l
 body, the bare `●` option list (selected row bright bold, others dim), and a
 trailing `(↑/↓ to choose, …)` hint line. No card, no border, no box.
 
+**The question scrolls; the options never move.** Title *and* body live inside
+`#modal-body`, a non-focusable `VerticalScroll`; the option list and the hint line
+sit outside it. `ask_user`'s question is the *title* (there is no body), so before
+this a 30-line question rendered as a 32-row static title, pushed the options to
+row 37 of a 24-row terminal — off-screen, with nothing able to scroll: the mouse
+wheel has no scrollable under the pointer and `PgUp`/`PgDn` were unbound. The
+height is computed per dialog (`ChoiceScreen._fit`): `min(80% of the screen)` minus
+the option rows minus the hint, so a short terminal shrinks the question first and
+the `●` list stays visible. `PgUp`/`PgDn` are priority bindings (focus is on the
+option list, which has nothing to page), and the wheel works by pointer position
+without focus. When — and only when — the region actually scrolls, the hint line
+grows a `· PgUp/PgDn to scroll` tail (`_sync_hint`, refreshed after layout and on
+resize); advertising keys with nothing to scroll would just make people doubt
+themselves.
+
 **Wiring is unchanged on the tool side.** `Console.ask_permission` checks
 `_tui` first and hands over to `app.ask_permission`; `ask_user` / `confirm_plan`
 route through the async-first entries (`ask_user_question_async` /
@@ -608,8 +684,9 @@ layering needed for both meanings to coexist.
 | `Tab` / `Shift+Tab` | slash menu open: apply the candidate; closed: move focus between block titles and the input line |
 | `Esc` | interrupt the running turn (no-op when idle); close the slash menu; cancel the open dialog |
 
-In a dialog: `↑`/`↓` move, `space` toggles (multi-select only), `Enter` confirms,
-`Esc` cancels with the conservative answer. A dialog's free-text input is the
+In a dialog: `↑`/`↓` move, `space` toggles (multi-select only), `PgUp`/`PgDn`
+scroll a long question or plan body, `Enter` confirms, `Esc` cancels with the
+conservative answer. A dialog's free-text input is the
 same `PromptEditor`, so `Ctrl+J` breaks the line and the box grows — multi-line
 answers and `/skill add` instructions are typed in one dialog.
 
@@ -649,6 +726,12 @@ a click (`Tab` still walks the focus chain; a focused title still toggles on
   that work.
 - Long answers re-render as Markdown at 10 Hz while streaming; a very long answer
   on a slow terminal is correspondingly heavier than the inline line-commit path.
+- **Frozen turns are mouse-only for folding.** Scrolling cost is bounded by
+  freezing finished turns into static chunks (see [Long
+  transcripts](#long-transcripts-the-live-window-and-frozen-chunks)); a chunk is a
+  single `Static`, so its blocks expand on click but are not in the `Tab` focus
+  chain. `Ctrl+R` / `Ctrl+T` still reach them. Keeping them keyboard-focusable
+  would mean keeping the widgets — which is the cost being avoided.
 
 ## Testing
 
@@ -656,6 +739,14 @@ a click (`Tab` still walks the focus chain; a focused title still toggles on
 Enter-toggle, `Ctrl+T`, thinking content staying plain text, tool result states,
 Rich/Markdown/math fidelity inside `Static`, sink delivery, attach/detach, and
 the `ask()` contract (submitted text, or `None` on quit).
+
+`tests/tui/test_frozen.py` pins the live-window cap: widget count stops growing
+after 60 turns, a turn becomes exactly one `FrozenChunk`, no freezing happens
+mid-turn, old text (banner / answer / tool output) is still readable, collapsed
+bodies survive inside the entry, click-to-toggle hits the row it hit (including
+after a resize rebuilds `rowmap`), `Ctrl+R`/`Ctrl+T` reach frozen entries,
+`/clear` drops them, and the **whole screen is byte-identical** before and after
+freezing.
 
 `tests/tui/test_deck.py` covers the status layer on both sides of the split. The
 pure half (`ui/_deck.py`, no app) pins the row semantics: plan's three states and
