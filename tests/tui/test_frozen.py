@@ -269,7 +269,8 @@ class TestFrozenInteraction:
             chunk = await self._frozen(app, pilot)
             kinds = [e.kind for e in chunk.entries]
             assert kinds == ["banner", "thinking", "tool", "entry"]
-            assert chunk.rowmap[0] == 0, "第 0 行必须是横幅"
+            assert chunk.rowmap[0] == -1, "横幅上方那一行是它的 margin（活块 CSS 同款）"
+            assert chunk.rowmap[1] == 0, "第 1 行起才是横幅本身"
             assert chunk.entries[1].collapsed is False       # 展开着（见 _frozen）
             assert chunk.entries[2].collapsed is True        # 工具块出厂折叠
             thinking_row = next(i for i, owner in enumerate(chunk.rowmap) if owner == 1)
@@ -333,8 +334,8 @@ class TestFrozenInteraction:
             await pilot.pause()
             assert len(chunk.rowmap) != wide, "窄屏上折行数变了，行表必须跟着变"
             assert set(chunk.rowmap) <= {-1, 0, 1, 2, 3}, "行表只能指向已有条目"
-            # 行表与"点哪一条"仍要一致：横幅永远是第 0 行
-            assert chunk.rowmap[0] == 0
+            # 行表与"点哪一条"仍要一致：横幅的 margin 之后紧跟横幅本身
+            assert chunk.rowmap[:2] == [-1, 0]
 
 
 # ── 5. /clear ─────────────────────────────────────────────────────

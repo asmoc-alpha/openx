@@ -68,6 +68,20 @@ and `/release-notes`.
   has nothing to page) and the wheel keeps working by pointer position. The hint
   line grows a `· PgUp/PgDn to scroll` tail only when the region actually scrolls:
   advertising keys with nothing to scroll just makes people doubt themselves.
+- **The view follows the bottom only once there is a bottom to follow.** The
+  anchor's position is "content bottom − viewport height", which is *negative*
+  while the content is shorter than the viewport, and the compositor writes it with
+  `set_reactive` (which bypasses `validate_scroll_y`'s clamp) — so `scroll_y = -6`
+  stuck, and Textual read that as "scrolled six rows off the top", pushing the
+  whole transcript **down** against the input line. The symptom was the startup
+  logo and info panel sitting at rows 6–18 of a 24-row terminal with six blank rows
+  above them. `FollowTail._sync_anchor` now runs after every virtual-size update:
+  short of a screen it detaches the anchor, zeroes the position (top-aligned, which
+  is where the logo belongs) and resets the follow flag — without that reset
+  `/clear` would leave it False and the next content would never follow again —
+  and once the content overflows it re-anchors unless the user has taken the scroll
+  position over. `TestTopAlignedUntilOverflow` pins both halves, including the real
+  `Console.show_startup` path rendering its panel from row 0.
 - **The trade, stated plainly.** A frozen chunk is one `Static`, so its blocks
   expand and collapse by **click**, not by `Tab` + `Enter` — they are out of the
   focus chain, because keeping them focusable means keeping the widgets, which is

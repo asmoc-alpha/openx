@@ -481,9 +481,10 @@ class UserMessage(Static):
         **横幅也要冻**：每回合一个横幅，不冻的话"冻结旧控件"只是把正文藏起
         来、横幅照样一回合长一个，控件数还是无界（实测 120 回合时 120 个
         横幅留在活窗口里）。冻结版由 ``_Banner`` 重画通栏色块——行内与全屏
-        都用 ``USER_BANNER_BG`` 这一个来源。
+        都用 ``USER_BANNER_BG`` 这一个来源；``margin_top=1`` 是活横幅 CSS 的
+        ``margin: 1 0 1 0`` 上边那一行，带上它冻结前后才不多不少。
         """
-        return FrozenEntry(kind="banner", renderable=self._body)
+        return FrozenEntry(kind="banner", renderable=self._body, margin_top=1)
 
 
 class StatusLine(Static):

@@ -271,13 +271,24 @@ Rich 行**（`openx/tui/frozen.py`）。一个 `FrozenChunk` 承载至多
 就像坏了。`/clear` 连冻结块一起清。
 
 跟随尾部是框架的活，不是我们的：`FollowTail`（`openx/tui/deck.py`，转录与子代理
-详情共用）在 mount 时调 `Widget.anchor()`，新内容在**布局那一拍**落到底部（那
-时几何量最新）；任何 `scroll_to`（滚轮、按键、程序化）都会解除锚定，用户滚回
-底部时 `_check_anchor` 自己恢复。旧实现在调用时量
-`max_scroll_y - scroll_y`，而 `mount` 是延后的——于是量出"满屏距离"，判定
-"用户在回看历史"，**然后再也不跟了**（实测 `scroll_y` 卡在 33，而
-`max_scroll_y` 涨到 475）。`app._pin_tail()` 仍会立刻滚一次（一批内容不必等一个
-布局周期），刷新后再确认一次。
+详情共用）调 `Widget.anchor()`，新内容在**布局那一拍**落到底部（那时几何量最
+新）；任何 `scroll_to`（滚轮、按键、程序化）都会解除锚定，用户滚回底部时
+`_check_anchor` 自己恢复。旧实现在调用时量 `max_scroll_y - scroll_y`，而
+`mount` 是延后的——于是量出"满屏距离"，判定"用户在回看历史"，**然后再也不跟
+了**（实测 `scroll_y` 卡在 33，而 `max_scroll_y` 涨到 475）。
+`app._pin_tail()` 仍会立刻滚一次（一批内容不必等一个布局周期），刷新后再确认
+一次。
+
+**锚定必须以"内容是否溢出一屏"为条件。** 锚定的位置是"内容底 − 视口高"，内容
+**不满一屏**时它是**负数**；而合成器是用 `set_reactive` 写进去的（绕过
+`validate_scroll_y` 的钳位），于是 `scroll_y = -6` 这种值会留下来。Textual 把它
+读成"内容已经往上滚了六行"，实际效果是把整段内容**往下压**到输入行上方：24 行
+终端上启动 logo/面板落在第 6–18 行，上面空六行，用户第一眼就觉得"界面反了"。
+`FollowTail._sync_anchor` 在每次虚拟尺寸更新后校正：不满一屏就解除锚定（位置
+归零、跟随状态复位——不复位的话 `/clear` 之后它卡在 False，下一条内容就永远不
+跟）；溢出后再按"用户有没有接管"重新锚定。
+`tests/tui/test_streaming.py::TestTopAlignedUntilOverflow` 两侧都钉着，其中一条
+走真实的 `Console.show_startup` 路径，断言面板从第 0 行开始。
 
 ## 输入行
 
@@ -610,6 +621,11 @@ sink 投递、attach/detach，以及 `ask()` 契约（返回提交的文本，�
 仍可读到、折叠条目的正文留在条目里、点击切的是被点中的那一条（含 resize 重建
 `rowmap` 之后）、`Ctrl+R`/`Ctrl+T` 覆盖到冻结条目、`/clear` 连块一起清，以及
 **整屏逐行完全一致**（冻结前 vs 冻结后）。
+
+`tests/tui/test_streaming.py::TestTopAlignedUntilOverflow` 钉住冻结所依赖的滚动
+契约：空转录与短内容都停在偏移 0（走真实 `Console.show_startup` 时启动面板从
+第 0 行开始）、内容长过一屏才开始贴底、用户上翻后不抢位置、`/clear` 回到顶端
+**且**为下一轮恢复跟随。
 
 `tests/tui/test_streaming.py` 用**真实事件对象**（`StreamReasoning` /
 `ToolStartEvent` / `ToolResultEvent`）驱动管线：答案分段、并行同名按 `call_id`

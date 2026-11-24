@@ -54,6 +54,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
+from textual.geometry import Size
 from textual.message import Message
 from textual.widgets import Static
 
@@ -393,29 +394,83 @@ class FollowTail(VerticalScroll):
     ``Widget.anchor()`` 让容器在**布局那一拍**（几何量最新的时候）把滚动位置
     拉到底；任何一次 ``scroll_to``（滚轮、键盘、程序化）都会
     ``release_anchor()`` 解除它；用户再滚回底部时 ``_check_anchor`` 自己恢复。
-    自己维护"要不要跟"的布尔量只会和它打架（试过：位置状态位会被"贴底到旧
-    的 max"误读成用户接管）。
 
-    所以这里的职责只剩两件：开机即锚定，以及给 app 一个**读得懂的**判断面
-    :attr:`following`（"现在还在跟吗"）。
+    **锚定必须按"内容满不满一屏"开关**（这里是踩过的坑）：锚定的位置是
+    "内容底 − 视口高"，内容**不满一屏**时这个数是**负数**，而合成器是用
+    ``set_reactive`` 写进去的（不过 ``validate_scroll_y`` 的钳位），于是
+    ``scroll_y = -20`` 这种值会留下来——Textual 把它当成"整段内容往上滚了
+    20 行"，实际效果是**内容贴到视口底部**：启动时的 logo / banner 会挤在
+    输入框上方，上面空一大片。所以 :meth:`_sync_anchor` 在每次虚拟尺寸更新
+    后检查一次：不满一屏就解除锚定并把位置归零（顶端对齐），满了再按"用户
+    是否还在跟"重新锚定。
+
+    剩下的职责就是给 app 一个**读得懂的**判断面 :attr:`following`。
     """
 
     can_focus = False
 
-    def on_mount(self) -> None:
-        # 锚定：新内容落地时自动贴底（直到用户自己滚开）
-        self.anchor()
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        #: 是否跟随尾部（用户自己滚开 → False；滚回底部 → True）。
+        #: 不能只读 ``_anchored``：内容不满一屏时我们**主动**不锚定，那时
+        #: 仍然算"在跟随"（只是没得跟），否则内容一溢出就永远不跟了。
+        self._following = True
 
     @property
     def following(self) -> bool:
-        """是否仍在贴底跟随（锚定着且没被任何滚动动作解除）。
+        """是否仍在贴底跟随（用户没把滚动位置接管走）。"""
+        return self._following
 
-        ``_anchored`` / ``_anchor_released`` 是 Textual 锚定机制的内部状态
-        （``textual>=8,<9``）：没有公开的只读查询，而"跟随与否"正是我们要
-        对外暴露的唯一事实。``anchor()`` 之后每次 ``scroll_to`` 都会置
-        ``_anchor_released``，滚回底部时 ``_check_anchor`` 复位。
-        """
-        return bool(self._anchored) and not self._anchor_released
+    # ── 锚定开关 ────────────────────────────────────────────────
+
+    def _scroll_update(self, virtual_size: Size) -> None:
+        """虚拟尺寸更新后校正锚定（此时 ``virtual_size`` 与容器尺寸都是新的）。"""
+        super()._scroll_update(virtual_size)
+        self._sync_anchor()
+
+    def _sync_anchor(self) -> None:
+        """内容满一屏 → 按需锚定；不满一屏 → 解除锚定并回到顶端。"""
+        try:
+            overflowing = self.max_scroll_y > 0
+        except Exception:
+            return                      # 还没进布局
+        if not overflowing:
+            # 不满一屏：锚定只会算出负数位置（见类 docstring），明确解除。
+            if self._anchored:
+                self.anchor(False)
+            if self.scroll_y != 0:
+                self.scroll_y = 0       # 顶端对齐（启动时的 logo / banner 在这）
+            # 没有"偏离"可言，跟随状态复位——否则 ``/clear`` 之后（内容缩回
+            # 一屏内）再去不掉这个 False，下一条内容就永远不跟了。
+            self._following = True
+            return
+        if not self._following:
+            return                      # 用户已接管：别抢
+        if not self._anchored or self._anchor_released:
+            # 内容刚长出第一屏（或用户滚回了底部）：锚上，位置立刻到底。
+            # ``anchor()`` 内部会顺手清掉 ``_anchor_released``（Textual 的
+            # ``scroll_end`` 里那一句），所以这里不必碰私有位。
+            self.anchor()
+
+    def release_anchor(self) -> None:
+        """被 ``scroll_to`` 解除（滚轮 / 键盘 / 程序化滚动都走这里）→ 停跟随。"""
+        super().release_anchor()
+        self._following = False
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        # 用户自己滚回底部 → 恢复跟随（与框架 ``_check_anchor`` 的判据同义）
+        if (
+            not self._following
+            and self.max_scroll_y > 0
+            and new_value >= self.max_scroll_y - 1
+        ):
+            self._following = True
+            self._sync_anchor()
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        """用户往上翻：**立刻**停跟随，不等这一滚落地。"""
+        self._following = False
 
 
 class DetailView(FollowTail):

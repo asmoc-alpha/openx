@@ -324,14 +324,28 @@ broken. `/clear` drops the chunks along with everything else.
 
 Following the tail is the framework's job, not ours: `FollowTail`
 (`openx/tui/deck.py`, shared by the transcript and the subagent detail view) calls
-`Widget.anchor()` on mount, so new content lands at the bottom *during layout*,
-when the geometry is current; any `scroll_to` (wheel, keys, programmatic) releases
-the anchor and `_check_anchor` restores it when the user comes back down. The
-previous implementation measured `max_scroll_y - scroll_y` at call time, and
-`mount` is deferred — so it read a full-screen distance, concluded "the user is
-reading history", and stopped following **forever** (measured: `scroll_y` stuck at
-33 while `max_scroll_y` climbed to 475). `app._pin_tail()` still scrolls once
+`Widget.anchor()` so new content lands at the bottom *during layout*, when the
+geometry is current; any `scroll_to` (wheel, keys, programmatic) releases the
+anchor and `_check_anchor` restores it when the user comes back down. The previous
+implementation measured `max_scroll_y - scroll_y` at call time, and `mount` is
+deferred — so it read a full-screen distance, concluded "the user is reading
+history", and stopped following **forever** (measured: `scroll_y` stuck at 33
+while `max_scroll_y` climbed to 475). `app._pin_tail()` still scrolls once
 immediately (so a batch does not wait a layout cycle) and once after refresh.
+
+**Anchoring must be conditional on the content overflowing.** Anchor position is
+`content bottom − viewport height`, which is **negative** when the content is
+shorter than the viewport — and the compositor writes it with `set_reactive`,
+bypassing `validate_scroll_y`'s clamp, so `scroll_y = -6` sticks. Textual reads
+that as "the content has scrolled six rows off the top", so the whole transcript is
+pushed **down** against the input line: the startup logo/panel sat at rows 6–18 of
+a 24-row terminal with six empty rows above it. `FollowTail._sync_anchor` runs
+after every virtual-size update: short of a screen, it detaches the anchor (and
+zeroes the position, and resets the follow flag — otherwise `/clear` leaves it
+False and the next content never follows); once the content overflows, it
+re-anchors if the user has not taken over. `tests/tui/test_streaming.py::
+TestTopAlignedUntilOverflow` pins both halves, including the real
+`Console.show_startup` path rendering its panel at row 0.
 
 ## The input line
 
@@ -747,6 +761,12 @@ bodies survive inside the entry, click-to-toggle hits the row it hit (including
 after a resize rebuilds `rowmap`), `Ctrl+R`/`Ctrl+T` reach frozen entries,
 `/clear` drops them, and the **whole screen is byte-identical** before and after
 freezing.
+
+`tests/tui/test_streaming.py::TestTopAlignedUntilOverflow` pins the scroll
+contract that freezing rides on: empty and short transcripts sit at offset 0 (the
+startup panel starts at row 0 after a real `Console.show_startup`), content that
+outgrows the viewport starts following the tail, a user scroll-away is respected,
+and `/clear` returns to the top *and* restores following for the next turn.
 
 `tests/tui/test_deck.py` covers the status layer on both sides of the split. The
 pure half (`ui/_deck.py`, no app) pins the row semantics: plan's three states and

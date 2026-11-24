@@ -135,6 +135,9 @@ class FrozenEntry:
     body: Sequence[Text] = field(default_factory=tuple)
     #: 折叠态（``title is None`` 的条目忽略它）
     collapsed: bool = False
+    #: 条目前的空行数（活块的 ``margin-top``；用户横幅是 1，其余是 0）。
+    #: 不带上它的话冻结会凭空少一行——内容整体上移一格。
+    margin_top: int = 0
 
     @property
     def collapsible(self) -> bool:
@@ -304,6 +307,10 @@ class FrozenChunk(Static):
         renderables: list[Any] = []
         rowmap: list[int] = []
         for index, entry in enumerate(self._entries):
+            # 条目**前**的间距（活块的 ``margin-top``：只有用户横幅有）
+            for _ in range(max(0, entry.margin_top)):
+                renderables.append(Text(""))
+                rowmap.append(-1)
             for renderable in entry.lines():
                 renderables.append(renderable)
                 rowmap.extend([index] * _line_count(renderable, console))

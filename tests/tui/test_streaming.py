@@ -1051,3 +1051,121 @@ class TestScrollbarHidden:
             app._scroll_to_end()
             await pilot.pause()
             assert transcript.scroll_y == 0
+
+
+class TestTopAlignedUntilOverflow:
+    """内容不满一屏时必须**顶端对齐**，满一屏之后才贴底跟随。
+
+    这是贴底跟随最容易踩的一脚：Textual 的锚定位置是"内容底 − 视口高"，
+    内容不满一屏时它是**负数**，而合成器用 ``set_reactive`` 写进去（不过
+    ``validate_scroll_y`` 的钳位），于是留在 ``scroll_y = -6`` 这种值上——
+    效果是整段内容被压到视口**底部**：启动时的 logo / startup 面板挤在输入
+    框上方，上面空一大片。用户第一眼就看到"界面反了"。
+    """
+
+    async def test_empty_transcript_is_not_shifted(self):
+        app = OpenXTui()
+        async with app.run_test(size=(100, 24)) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            transcript = app._transcript
+            assert transcript.max_scroll_y == 0
+            assert transcript.scroll_y == 0, "空转录不得有负偏移（那会把内容压到底部）"
+
+    async def test_startup_panel_renders_at_the_top(self):
+        """真路径：``Console.show_startup`` → logo 面板必须在第 0 行。"""
+        from openx.config import OpenXConfig
+        from openx.instructions import ProjectInfo
+        from openx.ui.console import Console as UiConsole
+
+        console = UiConsole(config=OpenXConfig(workspace="/tmp"))
+        app = OpenXTui()
+        async with app.run_test(size=(100, 24)) as pilot:
+            console.attach_tui(app)
+            console.show_startup(ProjectInfo(), instructions_loaded=False)
+            await _settle(pilot, 3)
+            transcript = app._transcript
+            assert transcript.max_scroll_y == 0, "本用例的内容不满一屏"
+            assert transcript.scroll_y == 0, "不满一屏时偏移必须为 0（顶端对齐）"
+            rows = [
+                strip.text.rstrip()
+                for strip in app.screen._compositor.render_strips()
+            ]
+            first = next(i for i, row in enumerate(rows) if row.strip())
+            assert first == 0, f"启动面板必须从第 0 行开始（实际第 {first} 行）"
+            assert "openx" in rows[first] + rows[first + 1], "第 0 行应已是面板顶边"
+
+    async def test_short_content_keeps_its_first_line_at_the_top(self):
+        from textual.widgets import Label
+
+        app = OpenXTui()
+        async with app.run_test(size=(100, 30)) as pilot:
+            transcript = app._transcript
+            for i in range(5):
+                await transcript.mount(Label(f"line {i}"))
+            await pilot.pause()
+            assert transcript.max_scroll_y == 0
+            assert transcript.children[0].region.y == transcript.content_region.y, (
+                "第一行必须贴着转录区顶部")
+
+    async def test_overflow_starts_following_the_tail(self):
+        from textual.widgets import Label
+
+        app = OpenXTui()
+        async with app.run_test(size=(100, 20)) as pilot:
+            transcript = app._transcript
+            for i in range(5):
+                await transcript.mount(Label(f"line {i}"))
+            await pilot.pause()
+            assert transcript.scroll_y == 0
+            for i in range(40):
+                await transcript.mount(Label(f"more {i}"))
+            await pilot.pause()
+            assert transcript.max_scroll_y > 0, "本用例要真的溢出"
+            assert transcript.following, "内容刚长出第一屏，应当开始跟随"
+            assert transcript.scroll_y == transcript.max_scroll_y, (
+                "溢出后必须贴底——否则用户看到的是开头，而输出在下面长")
+
+    async def test_clearing_back_to_short_returns_to_the_top(self):
+        """``/clear`` 之后内容不满一屏 → 必须回到顶端（不能停在底部）。"""
+        from textual.widgets import Label
+
+        app = OpenXTui()
+        async with app.run_test(size=(100, 20)) as pilot:
+            transcript = app._transcript
+            for i in range(60):
+                await transcript.mount(Label(f"line {i}"))
+            await pilot.pause()
+            assert transcript.max_scroll_y > 0
+            transcript.scroll_to(y=0, animate=False)      # 用户先上翻（停止跟随）
+            await pilot.pause()
+            assert not transcript.following
+            app.clear_transcript()
+            await pilot.pause()
+            for i in range(3):
+                await transcript.mount(Label(f"fresh {i}"))
+            await pilot.pause()
+            assert transcript.max_scroll_y == 0
+            assert transcript.scroll_y == 0, "清空后新内容必须从顶部开始"
+            assert transcript.following, "内容缩回一屏内，跟随状态要复位"
+
+    async def test_following_resumes_after_clear_then_overflow(self):
+        """清空 → 新内容再次溢出时仍要贴底（跟随状态不能卡在 False）。"""
+        from textual.widgets import Label
+
+        app = OpenXTui()
+        async with app.run_test(size=(100, 20)) as pilot:
+            transcript = app._transcript
+            for i in range(60):
+                await transcript.mount(Label(f"line {i}"))
+            await pilot.pause()
+            transcript.scroll_to(y=0, animate=False)
+            await pilot.pause()
+            app.clear_transcript()
+            await pilot.pause()
+            for i in range(60):
+                await transcript.mount(Label(f"fresh {i}"))
+            await pilot.pause()
+            assert transcript.max_scroll_y > 0
+            assert transcript.following, "用户没有主动偏离这次的新内容"
+            assert transcript.scroll_y == transcript.max_scroll_y
