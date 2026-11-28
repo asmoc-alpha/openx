@@ -31,6 +31,7 @@ from openx.goal import (
     STATE_ABORTED,
     STATE_ACHIEVED,
     STATE_FAILED,
+    VerifyRun,
 )
 from openx.llm import StreamDone
 from openx.permissions import Permission, PermissionRules
@@ -553,6 +554,69 @@ class TestEndToEnd:
         assert len(agent.tools["shell"].calls) == MAX_ATTEMPTS, "每轮比对跑一次"
         # 报告留痕：三轮全记下来
         assert agent.goal.report_markdown().count("第 ") >= MAX_ATTEMPTS
+
+
+# ── 9. 面板投影（web 目标卡的数据源）─────────────────────────────
+
+
+class TestSnapshot:
+    def test_snapshot_exposes_phase_loop_and_checks(self, tmp_path):
+        """``snapshot()`` 是 web 目标卡的唯一数据源：口径分开、可序列化。"""
+        agent = _make_agent(tmp_path)
+        agent.start_goal("让 tests 全绿")
+        _clarified(agent)
+        _ = agent.goal.plan(["跑一遍 pytest"])
+        agent.goal.enter_verify()
+        agent.goal.finish_attempt(
+            [VerifyRun("python -m pytest tests -q", False, "2 failed")]
+        )
+
+        snap = agent.goal.snapshot()
+        # 下行事件直接带它 → 必须能过 JSON（不含 dataclass / 对象引用）
+        assert json.loads(json.dumps(snap)) == snap
+        # 阶段回到计划（比对失败 → 下一轮计划），尝试计到 2
+        assert snap["phase"] == PHASE_PLAN and snap["phase_label"] == "计划制订"
+        assert snap["attempt"] == 2 and snap["max_attempts"] == MAX_ATTEMPTS
+        assert snap["state"] == "active" and snap["state_label"] == "进行中"
+        # 契约与验证命令照登记原文给（不改写）
+        assert snap["verify"] == ["python -m pytest tests -q"]
+        assert snap["criteria"] == ["pytest 全绿", "无新增 skip"]
+        # 实测结果只认退出码，摘录原样带出
+        assert len(snap["runs"]) == 1
+        assert snap["runs"][0]["ok"] is False
+        assert snap["runs"][0]["excerpt"] == "2 failed"
+        # 第 1 轮 failed；第 2 轮已经开了但还没比对（verdict 空 = 未比对，
+        # 不是"通过"也不是"失败"——如实留白）
+        assert [past["verdict"] for past in snap["attempts"]] == ["failed", ""]
+        # 状态机自己不数工具轮（由 agent 在回合边界累加，见下一个用例）
+        assert snap["loop_rounds"] == 0
+
+    @pytest.mark.asyncio
+    async def test_loop_rounds_accumulate_across_turns(self, tmp_path):
+        """loop 计数 = 每个**已结束**回合的工具往返之和，不预支当前回合。"""
+        agent = _make_agent(tmp_path, responses=[
+            # 第 1 回合：只说话、不调工具 → 0 轮
+            ("我先看看仓库结构。", None),
+            # 第 2 回合：调一次 goal_clarify → 1 轮
+            (None, [_tool_call("goal_clarify", {
+                "clarified": "tests 全绿且不新增 skip",
+                "criteria": ["pytest 全绿"],
+                "verify": ["python -m pytest tests -q"],
+            }, "c1")]),
+            ("契约已确认。", None),
+        ])
+        agent.start_goal("让 tests 全绿")
+
+        _ = [c async for c in agent.stream_run(agent.take_pending_turn())]
+        assert agent.last_tool_rounds == 0
+        assert agent.goal.loop_rounds == 0
+        assert agent.goal.turns == 1
+
+        _ = [c async for c in agent.stream_run(agent.take_pending_turn())]
+        assert agent.last_tool_rounds == 1
+        # 累计的是"已结束回合"的实测值——面板再叠当前回合的实时轮次
+        assert agent.goal.loop_rounds == 1
+        assert agent.goal.turns == 2
 
 
 def asyncio_run(coro):

@@ -234,14 +234,18 @@ function applyEvent(ev) {
       break;
     case "user_message":
       // 带附件/多模态时 ev.content 为 parts 列表（缩略图/文件 chip）；纯文本
-      // 事件无 content，仍走 text（与旧版一致）
-      Chat.appendUser(ev);
+      // 事件无 content，仍走 text（与旧版一致）。
+      // synthetic：goal 模式在回合边界自己推进的一拍——指令正文是发给模型的，
+      // 端只渲染那行阶段标签（夹注），绝不冒充用户提问。
+      if (ev.synthetic) Chat.appendMeta(ev.text || "◎ goal · 自动推进");
+      else Chat.appendUser(ev);
       AppState.streaming = true;
       $("messages").classList.add("streaming");
       Chat.startTurn();   // 正文/思考/工具缓冲按回合隔离（见 startTurn）
       showTurnBar(true);
       TaskPanel.onTurnStart(
-        ev.text || (Array.isArray(ev.content) && ev.content.length ? "📎 附带内容" : "")
+        ev.synthetic ? (ev.text || "◎ goal")
+          : (ev.text || (Array.isArray(ev.content) && ev.content.length ? "📎 附带内容" : ""))
       );
       updateBreadcrumb();
       break;
@@ -283,8 +287,13 @@ function applyEvent(ev) {
       AppState.ackOutbox(ev.msg_id || "");
       break;
     case "todos":
-      // 执行计划快照（todo_write 全量；attach 补发）→ 任务流 tab
+      // 执行计划快照（todo_write / goal_plan 全量；attach 补发）→ 任务流 tab
       TaskPanel.onTodos(ev.todos || []);
+      break;
+    case "goal":
+      // goal 模式目标快照（状态型：阶段 / 尝试 / loop 轮数 / 验证结果；
+      // null = 目标已不在 → 清空目标卡）
+      TaskPanel.onGoal(ev.goal || null);
       break;
     case "fleet":
       // 子 agent 快照（task 委派；变化才广播）→ 任务流 tab

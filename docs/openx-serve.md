@@ -52,7 +52,7 @@ openx serve --host 0.0.0.0 --port 9000
 |---|---|
 | `system/init` | 开场：session_id / model / tools |
 | `history` | attach 快照：既有对话消息列表 |
-| `user_message` | 一条用户消息 |
+| `user_message` | 一条用户消息。带附件时另含 `content`（多模态 parts）；`synthetic: true` = 不是用户打的，是 goal 模式在回合边界自己推进的一拍，此时 `text` 是给人看的一行阶段标签（端渲染成夹注，**不是**用户气泡） |
 | `text_delta` / `thinking_delta` | 流式文本 / 推理增量（`[dim]` 标签已剥） |
 | `tool_use` | 工具开始：name / args_summary（shell 给**完整命令**）/ target / `call_id`（配对键）/ `round`（本回合第几次模型请求产生这批调用）/ `diff`（文本操作的变更预览：`{path, added, removed, rows}`，探测不到则**不出现该键**） |
 | `tool_result` | 工具结果：name / is_error / output（上限 2000 字符）/ `call_id` / `round` / `duration_ms`（**服务端实测**，测不到则**不出现该键**）/ `output_chars`（截断前原始长度）/ `truncated` / `diff`（退路：`{rows}`，无 path/统计；出错时不出现） |
@@ -63,6 +63,9 @@ openx serve --host 0.0.0.0 --port 9000
 | `ask_user` | 交互提问：request_id / question / options（`{label, description}`）/ multi_select；端以同 request_id 的 `ask_user_response` 应答，超时 / 断流 / 空答服务端落保守默认 |
 | `plan_request` | 计划审批：request_id / plan；端以同 request_id 的 `plan_response` 应答，超时 / 断流按拒绝 |
 | `interaction` | 人工闸门**可观测性**：`phase=open`（kind = permission / ask_user / plan，带 tool / detail ="在等谁批什么"）→ `phase=close`（outcome = approved / denied / timeout / answered / skipped / rejected / cancelled / disconnected）。**紧跟**在对应请求事件之后（首个事件仍是请求——老客户端只认它），是任务面板"卡在哪 / 谁批的"的唯一真源 |
+| `todos` | 执行计划全量快照：`[{content, activeForm, status}]`。**状态**不是增量（端收到即整体替换），`todo_write` 与 `goal_plan` 收尾都触发，attach 时非空补发 |
+| `fleet` | 子 agent 运行态快照：`[{id, label, subagent_type, status, tools_count, elapsed}]`。回合级 ticker 变化才广播，attach 时非空补发 |
+| `goal` | goal 目标快照：`GoalSession.snapshot()` 原样 + `turn_rounds`（**本回合**实时工具往返数）。阶段 / 尝试 `n/3` / 回合 `n/24` / `loop_rounds`（已结束回合累计）+ `turn_rounds` / 契约 / 验收标准 / 每条验证命令的实测结果（`runs[].ok`）。**状态**不是增量，指纹变化才广播；`goal: null` = 目标已不在（端清空目标卡）；attach 只补发**开启中**的目标 |
 
 上行（端 → 服务端）：
 

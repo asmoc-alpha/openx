@@ -12,11 +12,16 @@ openx serve（P4）核心：一个 ServeSession 宿主一个 agent（长存会�
 - **attach 快照**：新客户端先收 ``init`` + ``serve_history(agent.history)`` +
   （回合中）``_live_user`` + ``_live_events`` 缓冲重放——迟到客户端看到
   当前上下文，前端 reducer 对 text_delta 追加到末条 assistant 气泡，
-  实时与迟加入渲染一致。执行计划（``todos``）与子 agent（``fleet``）
-  是状态型数据，attach 时非空即补发快照。
-- **执行计划 / 子 agent**：``todo_write`` 收尾触发计划全量广播；子代理
-  运行态由回合级 ticker 轮询 ``FleetMonitor`` 快照、变化才广播（父
-  agent 等工具时不 yield 事件，事件驱动看不到回合中段的子代理活动）。
+  实时与迟加入渲染一致。执行计划（``todos``）、子 agent（``fleet``）与
+  goal 目标卡（``goal``）是状态型数据，attach 时非空即补发快照。
+- **执行计划 / 子 agent**：``todo_write`` / ``goal_plan`` 收尾触发计划全量
+  广播；子代理运行态由回合级 ticker 轮询 ``FleetMonitor`` 快照、变化才广播
+  （父 agent 等工具时不 yield 事件，事件驱动看不到回合中段的子代理活动）。
+- **goal 模式**（三段式收敛，见 ``openx/goal.py``）：目标快照随闸门收尾、
+  回合边界与**工具轮变化**广播（变化才发，指纹比较）——面板上的阶段、尝试
+  ``n/3``、loop 轮数因此始终是实测值。agent 在回合边界自己推进的下一拍以
+  ``synthetic`` 的 ``user_message`` 进队：指令正文照发模型，端只看到一行
+  阶段标签（绝不伪装成用户提问）。
 - **interrupt**：cancel ``_turn_task``；``_run_turn`` 捕获 CancelledError 后
   广播 ``{"type":"interrupted"}`` 并**正常返回**（不毒死 worker）。回合中
   cancel 安全：取消在 ``stream_run`` 的取消边界上收口——被打断的那一轮
@@ -113,6 +118,18 @@ def _panels_sig(panels: list[dict]) -> tuple:
     return tuple((p["name"], tuple(p["lines"])) for p in panels)
 
 
+def _goal_sig(payload: dict | None) -> str | None:
+    """goal 快照指纹（变化才广播的比较键）。
+
+    用规范化的 JSON 串而不是 tuple：快照是**嵌套**结构（criteria / runs /
+    attempts），逐层摊平成 tuple 只为比较太脆——加一个字段就忘一处。序列化
+    保证键序稳定（``sort_keys``），同内容恒得同串。
+    """
+    if payload is None:
+        return None
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
 @dataclass
 class Upload:
     """一次上传的附件（/api/upload 产物；submit 按注册 id 解析）。
@@ -139,10 +156,14 @@ class _Pending:
     """回合队列项：用户消息（可能带多模态 content）。
 
     ``content`` 为 ``str``（纯文本快路径）或 OpenAI parts 列表（带附件）。
+    ``synthetic``：这条不是用户打的，是 agent 在回合边界自己推进的（goal
+    模式的阶段指令）——回合照跑，但下行事件要标成合成回合，端渲染成夹注
+    而不是用户气泡（见 ``protocol.user_message``）。
     """
 
     text: str
     content: Any
+    synthetic: bool = False
 
 
 class _WebInputNeeded(Exception):
@@ -222,6 +243,11 @@ class ServeSession:
         # 到达时间差去猜（迟到客户端 attach 时重放会把耗时算成 0ms）。
         self._tool_starts: dict[str, float] = {}
         self._tool_starts_by_name: dict[str, list[float]] = {}
+        # goal 状态快照（三段式收敛）：_goal_sig 是上帧指纹（变化才广播），
+        # _live_round 是本回合已跑到的工具往返数（回合开始归零）——面板上
+        # "loop 次数"的**实时**那一半，另一半（已结束回合的累计）在状态机里。
+        self._goal_sig: str | None = None
+        self._live_round = 0
 
     # ── 生命周期 ─────────────────────────────────────────────────
 
@@ -319,6 +345,11 @@ class ServeSession:
         fleet = self._fleet_snapshot()
         if fleet:
             self._enqueue(client, protocol.serve_fleet(fleet))
+        # goal 快照：开启中的目标才补发（已收口的不发——``/clear`` 后的新
+        # 会话不该看到一张属于上个会话"已中止"的旧卡）。
+        goal = self._goal_payload()
+        if goal is not None:
+            self._enqueue(client, protocol.serve_goal(goal))
         # 面板快照（ui/v1）：宠物等常驻面板 attach 即可见（不等下一拍）。
         # 空面板不入快照——端默认无面板，多余空事件只扰动既有事件序。
         panels = self._current_panels()
@@ -344,6 +375,9 @@ class ServeSession:
                 self._panel_task.cancel()
                 self._panel_task = None
             self._panel_sig = None
+            # 无客户端时 goal 指纹一并复位：重连的客户端会经 attach 快照
+            # 拿到全量（不该因为"上帧发过"而在新连接里缺一拍）。
+            self._goal_sig = None
 
     # ── 插件 UI 面板广播（ui/v1，web 常驻面板）────────────────────
 
@@ -412,8 +446,46 @@ class ServeSession:
         ]
 
     def _broadcast_todos(self) -> None:
-        """todo_write 收尾后广播当前执行计划（全量替换语义）。"""
+        """``todo_write`` / ``goal_plan`` 收尾后广播当前执行计划（全量替换语义）。
+
+        ``goal_plan`` 必须同列：它把拆解出的步骤**原地写入** ``agent.todos``
+        （见 ``tools/goal_tools.py``），但工具名不叫 ``todo_write``——只认
+        后者的话，goal 模式的计划永远推不到面板上，用户就只能看着一个空
+        计划区陪 agent 跑完整个目标。
+        """
         self.broadcast(protocol.serve_todos(self._todos_snapshot()))
+
+    # ── goal 状态广播（目标卡数据源）─────────────────────────────
+
+    def _goal_payload(self, live_round: int | None = None) -> dict | None:
+        """agent.goal → 下行快照；没有目标 / 目标已收口 → ``None``。
+
+        收口后不再下行（``None`` 会让端清空卡片）——除非**当场**发生过一次
+        广播，那时端已经看到终态卡片，直到下一次会话重置为止。attach 只补
+        发开启中的目标：迟到客户端（或 ``/clear`` 后的新连接）不该看到一条
+        属于过去的"已中止"目标。
+        """
+        goal = getattr(self.agent, "goal", None)
+        snapshot = getattr(goal, "snapshot", None)
+        if not callable(snapshot) or not getattr(goal, "is_open", False):
+            return None
+        try:
+            payload = dict(snapshot())
+        except Exception:  # noqa: BLE001 - 面板坏了不该炸回合
+            _log.exception("goal snapshot failed; broadcasting none")
+            return None
+        rounds = self._live_round if live_round is None else int(live_round or 0)
+        payload["turn_rounds"] = max(int(rounds or 0), 0)
+        return payload
+
+    def _broadcast_goal(self, live_round: int | None = None) -> None:
+        """goal 快照变化才广播（指纹比较，同面板通道的纪律）。"""
+        payload = self._goal_payload(live_round)
+        sig = _goal_sig(payload)
+        if sig == self._goal_sig:
+            return
+        self._goal_sig = sig
+        self.broadcast(protocol.serve_goal(payload))
 
     def _fleet_snapshot(self) -> list[dict]:
         """FleetMonitor 快照 → 下行投影（只带状态与活跃度，不带行缓冲）。"""
@@ -482,6 +554,7 @@ class ServeSession:
         text: str,
         msg_id: str = "",
         attachments: Optional[list[str]] = None,
+        synthetic: bool = False,
     ) -> bool:
         """用户消息入队（任一客户端可发；回合串行消费）。
 
@@ -493,6 +566,8 @@ class ServeSession:
         ``attachments``：随消息引用的上传 id（/api/upload 预传）——按注册
         表解析成多模态 content parts 入队；空/无效 = 纯文本快路径（content
         恒为 ``str``）。纯文本 + 无有效附件才拒绝（行为与扩展前一致）。
+        ``synthetic``：agent 自己在回合边界推进的合成回合（goal 阶段指令），
+        不来自任何客户端——端据此把它渲染成夹注而非用户气泡。
         返回是否真正入队。
         """
         content = self._compose(text, list(attachments or []))
@@ -511,7 +586,7 @@ class ServeSession:
             while len(self._seen_msg_ids) > _MSG_ID_CACHE:
                 self._seen_msg_ids.popitem(last=False)
             self.broadcast(protocol.message_ack(msg_id))
-        self._queue.put_nowait(_Pending(text, content))
+        self._queue.put_nowait(_Pending(text, content, synthetic=synthetic))
         return True
 
     # ── 上传附件（/api/upload 产物；submit 按 id 解析成 content）───────
@@ -648,12 +723,22 @@ class ServeSession:
         # 会让耗时变成"上一轮到这个点"的胡话，宁可清空重记。
         self._tool_starts.clear()
         self._tool_starts_by_name.clear()
+        # 本回合已跑到的工具往返数（goal 目标卡上的实时 loop 计数）
+        self._live_round = 0
         # 带附件/多模态时广播 content（端据此渲染缩略图与文件 chip）；
-        # 纯文本事件不含 content 键（与存量逐字节一致）
+        # 纯文本事件不含 content 键（与存量逐字节一致）。
+        # 合成回合（goal 的阶段指令）另带 synthetic：``text`` 换成一行给人
+        # 看的阶段标签——那段指令正文是写给模型的，不该出现在转录里冒充
+        # 用户提问（端据此渲染夹注而不是用户气泡）。
+        shown = text
+        if pending.synthetic:
+            shown = self._goal_announce()
         event = (
-            protocol.user_message(text)
+            protocol.user_message(shown, synthetic=pending.synthetic)
             if isinstance(pending.content, str)
-            else protocol.user_message(text, content=pending.content)
+            else protocol.user_message(
+                shown, content=pending.content, synthetic=pending.synthetic,
+            )
         )
         self._live_user = event
         self.broadcast(event)
@@ -724,12 +809,26 @@ class ServeSession:
                     art = protocol.artifact(path, tool)
                     self._live_events.append(art)
                     self.broadcast(art)
-                # 执行计划：todo_write 收尾即广播全量快照（任务是状态不是增量）
-                if isinstance(ev, ToolResultEvent) and ev.name == "todo_write":
+                # 执行计划：todo_write / goal_plan 收尾即广播全量快照
+                # （任务是状态不是增量；goal_plan 也往 agent.todos 里写）
+                if isinstance(ev, ToolResultEvent) and ev.name in (
+                    "todo_write", "goal_plan",
+                ):
                     self._broadcast_todos()
+                # goal 三个阶段闸门（澄清/计划/比对）收尾 → 目标卡跟着翻页
+                if isinstance(ev, ToolResultEvent) and str(
+                    getattr(ev, "name", "")
+                ).startswith("goal_"):
+                    self._broadcast_goal()
                 projected = self._project(ev)
                 if projected is None:
                     continue
+                # loop 计数：工具事件自带本回合第几轮（agent 填的 round），
+                # 取高水位——并行批次里同轮多个调用不会把计数抬高
+                round_no = int(projected.get("round") or 0)
+                if round_no > self._live_round:
+                    self._live_round = round_no
+                    self._broadcast_goal(self._live_round)
                 self._live_events.append(projected)
                 self.broadcast(projected)
             self.broadcast(self._result_event(started))
@@ -760,28 +859,43 @@ class ServeSession:
         # 因此打断后绝不会凭空起一轮。
         self._advance_goal()
 
+    def _goal_announce(self) -> str:
+        """合成回合的一行阶段标签（给人看，不是发给模型的指令正文）。
+
+        与 CLI 的 ``◎ Goal · 执行 · 尝试 2/3 · 自动推进`` 同一句话——两端看到
+        的"目标在推进"必须是同一件事。状态机没在跑时退回一句中性提示（理论上
+        不会发生：合成回合只在目标还开着时才会被排进队列）。
+        """
+        from ...ui._style import MARK_GOAL
+
+        goal = getattr(self.agent, "goal", None)
+        progress = getattr(goal, "progress", "") if goal is not None else ""
+        return f"{MARK_GOAL} goal · {progress} · 自动推进 / auto" if progress else (
+            f"{MARK_GOAL} goal · 自动推进 / auto"
+        )
+
     def _advance_goal(self) -> None:
         """把 agent 交回的合成回合排进队列（goal 三段式的下一拍）。
 
         与 CLI REPL 同一条纪律：推进指令由 agent 在回合边界写入
-        （``goal_after_turn``），端只负责送进去。先广播一行阶段提示，免得
-        浏览器里凭空冒出一大段指令正文却没有任何解释。
+        （``goal_after_turn``），端只负责送进去。这里**不另发提示行**——那行
+        阶段标签随合成回合的 ``user_message``（带 ``synthetic``）一起下发，
+        端渲染成夹注；早先在这里发 ``text_delta`` 的写法是死的：那一刻前一
+        回合的 ``result`` 已经广播、端不再是流式态，前端会直接丢弃非会话态的
+        text_delta（见 ``web/app.js``），浏览器里永远看不到它。
+
+        末尾的 ``_broadcast_goal()`` 负责把刚翻过的阶段 / 新累计的 loop 轮数
+        推到目标卡上（打断路径下 ``pending_turn`` 为 None，照样会广播——
+        面板看到的是"停在哪个阶段"，这是事实）。
         """
+        self._broadcast_goal()
         take = getattr(self.agent, "take_pending_turn", None)
         if not callable(take):
             return
         pending = take()
         if not pending:
             return
-        goal = getattr(self.agent, "goal", None)
-        progress = goal.progress if goal is not None else ""
-        try:
-            self.broadcast(protocol.text_delta(
-                f"◎ goal · {progress} · 自动推进 / auto"
-            ))
-        except Exception:  # noqa: BLE001 - 提示失败不影响回合
-            _log.debug("goal phase announce failed", exc_info=True)
-        self.submit(pending)
+        self.submit(pending, synthetic=True)
 
     async def _run_slash_command(self, text: str, started: float) -> None:
         """web 端斜杠命令：CLI 注册表分发 → 捕获输出 → 广播成一条回复。

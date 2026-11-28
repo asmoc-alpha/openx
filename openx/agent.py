@@ -1279,6 +1279,10 @@ class OpenXAgent:
         if goal is None or not goal.is_open or self._mode != "goal":
             return
         goal.turns += 1
+        # loop 次数：本回合实际跑过的工具往返（``last_tool_rounds`` 是服务端
+        # 实测值，回合收口处才有）。账户口径是"已结束回合的累计"，当前回合的
+        # 实时轮次由展示层补——两段相加才是面板上那个数，绝不在这里预支。
+        goal.loop_rounds += int(getattr(self, "last_tool_rounds", 0) or 0)
         if goal.turns > GOAL_MAX_TURNS:
             self.end_goal(GOAL_FAILED, f"exceeded {GOAL_MAX_TURNS} goal turns")
             return

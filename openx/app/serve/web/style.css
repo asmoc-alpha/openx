@@ -1590,6 +1590,21 @@ body.is-resizing #task-panel { transition: none; }
   white-space: nowrap;
 }
 
+/* goal 目标卡：值要能折行（目标与契约是整句话，不是短字段——沿用统计行的
+   单行省略会把"要做成什么"截成半句，而那正是这张卡存在的理由） */
+#goal-stats .stat-row { align-items: flex-start; }
+#goal-stats .stat-val {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: right;
+  color: var(--text);
+}
+#goal-stats .goal-obj { text-align: left; }
+.goal-check-command { font-family: var(--mono); }
+/* 终态标记：达成/未达成各一行结论，颜色即结论（不再另加图标列） */
+#goal-stats .goal-achieved { color: var(--green); }
+#goal-stats .goal-failed { color: var(--red); }
+
 /* 任务路径（trace tab）：回合折叠卡 + 块级文本 */
 .trace-rounds { display: flex; flex-direction: column; gap: 8px; }
 .trace-round {

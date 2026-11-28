@@ -106,6 +106,59 @@ def test_css_has_panel_styles():
     assert ".panel-line {" in css
 
 
+# ── goal 目标卡（阶段 / 执行状态 / loop 次数）─────────────────────
+
+
+def test_goal_section_starts_hidden():
+    """目标卡起始 hidden——没有目标时它不该占版面（服务端 goal=null 也清空）。"""
+    html = _read("index.html")
+    assert re.search(r'<div class="tp-section" id="goal-section" hidden', html)
+    assert 'id="goal-stats"' in html
+    assert 'id="goal-checks"' in html
+
+
+def test_appjs_dispatches_goal_event():
+    """reducer 有 goal 分支 → TaskPanel.onGoal（状态型快照，null 即清空）。"""
+    app = _read("app.js")
+    assert 'case "goal":' in app
+    assert "TaskPanel.onGoal(" in app
+
+
+def test_taskpanel_renders_goal_facts_only():
+    """目标卡只渲染服务端给的事实：三套口径分开、验证结果只认 ok。"""
+    js = _read("task-panel.js")
+    assert "renderGoal()" in js and "onGoal(goal)" in js
+    # 三个不同口径各自成行，不合并成一个唬人的大数
+    assert '"loop"' in js
+    for key in ("loop_rounds", "turn_rounds", "goal.max_turns", "goal.attempt"):
+        assert key in js, f"目标卡缺少 {key} 口径"
+    # 验证命令的结果只认实测 ok；没记录就是"未比对"，绝不猜通过
+    assert 'run.ok' in js and '"未比对"' in js
+    # 无目标 → 整块隐藏
+    assert "section.hidden = true" in js
+
+
+def test_goal_card_uses_textcontent():
+    """XSS 纪律：目标/契约/验证命令都是模型或用户文本，一律 textContent。"""
+    js = _read("task-panel.js")
+    assert "vv.textContent = v" in js          # 目标卡键值行
+    assert "title.textContent" in js           # 目标卡条目
+    # 目标卡不得拼接 innerHTML（清空除外，既有约定）
+    body = js.split("renderGoal() {", 1)[1].split("renderPlan() {", 1)[0]
+    assert "goal-meta" in body, "切片没落在目标卡方法体上"
+    assert "innerHTML +=" not in body
+    assert ".innerHTML =" not in body.replace('host.innerHTML = ""', "")
+
+
+def test_synthetic_turn_renders_as_meta():
+    """合成回合（goal 自动推进）渲染成夹注，绝不冒充用户气泡。"""
+    app = _read("app.js")
+    assert "ev.synthetic" in app
+    assert "Chat.appendMeta(ev.text" in app
+    # 非合成仍走 appendUser（行为不变）
+    assert "else Chat.appendUser(ev)" in app
+
+
 # ── P4.1 交互弹窗：ask_user / plan_request ───────────────────────────────
 
 

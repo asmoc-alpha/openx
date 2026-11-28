@@ -156,6 +156,11 @@ class GoalSession:
     phase: str = PHASE_CLARIFY
     attempt: int = 0
     turns: int = 0
+    #: 已结束回合累计的**工具往返**数（agent loop 迭代次数）。
+    #: 与 ``turns`` 不同口径：一个回合（goal turn）内可以跑很多轮工具；
+    #: 与 ``attempt`` 也不同——attempt 是"计划→执行→比对"的圈数。
+    #: 由 ``OpenXAgent.goal_after_turn`` 在回合收口时按实测值累加。
+    loop_rounds: int = 0
     gates: int = 0
     gates_checked: int = 0
     nudges: dict[str, int] = field(default_factory=dict)
@@ -190,6 +195,20 @@ class GoalSession:
             failed = attempt.failed_runs()
             if failed:
                 return failed
+        return []
+
+    def latest_runs(self) -> list[VerifyRun]:
+        """最近一次**真跑过**的比对结果（跨尝试往回找）。
+
+        ``current_attempt().runs`` 不能直接当"这些命令现在什么结果"用：比对
+        一失败，状态机立刻开一轮新的空尝试，当前尝试的 ``runs`` 于是为空。
+        而界面要回答的是"上一次跑下来是什么样"——空着就退化成满屏"未比对"，
+        恰好发生在用户最需要看到失败证据的时候。故往回找最近一次有实测记录
+        的尝试；一次都没跑过时才返回空表（那时"未比对"是实话）。
+        """
+        for attempt in reversed(self.attempts):
+            if attempt.runs:
+                return list(attempt.runs)
         return []
 
     # ── ① 目标澄清 ───────────────────────────────────────────────
@@ -546,8 +565,7 @@ class GoalSession:
             lines.append(f"契约 / Contract: {self.clarified}")
         for index, item in enumerate(self.criteria, 1):
             lines.append(f"  验收标准 {index}: {item}")
-        latest = {run.command: run for run in (self.current_attempt().runs if
-                                               self.current_attempt() else [])}
+        latest = {run.command: run for run in self.latest_runs()}
         for command in self.verify:
             run = latest.get(command)
             mark = MARK_PENDING if run is None else (MARK_OK if run.ok else MARK_FAIL)
@@ -555,6 +573,57 @@ class GoalSession:
         if self.summary:
             lines.append(f"结论 / Summary: {self.summary}")
         return lines
+
+    # ── 状态投影（界面用）───────────────────────────────────────
+
+    def snapshot(self) -> dict[str, Any]:
+        """界面可消费的**纯数据**快照（JSON 可序列化，不带 dataclass 实例）。
+
+        与 :meth:`status_lines` 的分工：那个是终端里给人读的文本行，这个是
+        web 面板的结构化状态（serve 的 ``goal`` 下行事件）。两者共用同一份
+        状态机字段，不各自维护"现在到哪一步"——否则面板与状态机迟早各说
+        一句。
+
+        三个**不同口径**的计数在这里并排给出，绝不混算：
+
+        - ``attempt``：第几次"计划 → 执行 → 比对"（上限 ``MAX_ATTEMPTS``）；
+        - ``turns``：这条目标已经消耗的回合数（上限 ``MAX_TURNS``）；
+        - ``loop_rounds``：已结束回合里累计的工具往返次数（agent loop 迭代）。
+          当前回合的实时轮次由 serve 侧补（它才看得见本轮的 ``round``）。
+        """
+        attempt = self.current_attempt()
+        return {
+            "objective": self.objective,
+            "state": self.state,
+            "state_label": STATE_LABELS.get(self.state, self.state),
+            "phase": self.phase,
+            "phase_label": self.label,
+            "attempt": max(self.attempt, 1),
+            "max_attempts": MAX_ATTEMPTS,
+            "turns": self.turns,
+            "max_turns": MAX_TURNS,
+            "loop_rounds": self.loop_rounds,
+            "gates": self.gates,
+            "clarified": self.clarified,
+            "criteria": list(self.criteria),
+            "verify": list(self.verify),
+            "steps": list(attempt.steps) if attempt is not None else [],
+            "runs": [
+                {"command": run.command, "ok": run.ok, "excerpt": run.excerpt}
+                for run in self.latest_runs()
+            ],
+            "attempts": [
+                {
+                    "index": past.index,
+                    "verdict": past.verdict,
+                    "runs": [
+                        {"command": run.command, "ok": run.ok} for run in past.runs
+                    ],
+                }
+                for past in self.attempts
+            ],
+            "summary": self.summary,
+        }
 
 
 if __name__ == "__main__":
@@ -629,6 +698,21 @@ if __name__ == "__main__":
     other = GoalSession(objective="提醒测试")
     assert other.nudge() is True and other.nudge() is True
     assert other.nudge() is False
+
+    # 状态投影（web 面板的下行数据源）：字段齐全、口径分开、纯 JSON 值
+    import json as _json
+
+    snap = session.snapshot()
+    _json.dumps(snap)                     # 必须可序列化（下行事件直接带它）
+    assert snap["state"] == STATE_ACHIEVED and snap["state_label"] == "已达成"
+    assert snap["attempt"] == MAX_ATTEMPTS and snap["max_attempts"] == MAX_ATTEMPTS
+    assert snap["criteria"] == ["pytest 全绿", "无新增 skip"]
+    assert snap["verify"] == ["python -m pytest tests -q"]
+    assert [past["verdict"] for past in snap["attempts"]] == [
+        "failed", "failed", "passed",
+    ]
+    assert snap["runs"] and snap["runs"][0]["ok"] is True
+    assert snap["loop_rounds"] == 0       # 状态机自己不数轮次（agent 累加）
 
     print(session.report_markdown())
     print("openx/goal.py OK ✓")

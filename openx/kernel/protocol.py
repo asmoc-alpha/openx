@@ -285,16 +285,27 @@ def permission_request(
 
 # ── serve 扩展（P4）：会话快照与终局事件（协议 = 账本外化的服务端应用）─
 
-def user_message(text: str, content: Any = None) -> dict[str, Any]:
+def user_message(
+    text: str, content: Any = None, synthetic: bool = False
+) -> dict[str, Any]:
     """serve 下行：一条用户消息（live 广播 / attach 快照共用）。
 
     ``content``：带图片/文件时的多模态 parts 列表（serve 扩展，可选）——
     前端据此渲染缩略图与文件 chip。不带则事件与纯文本版完全一致
     （无 ``content`` 键），存量消费者零改动。
+
+    ``synthetic``：这条"消息"不是用户打的，是 agent 在回合边界自己推进的
+    （goal 模式的阶段指令，见 ``agent.goal_after_turn``）。为真时 ``text``
+    是**给人看的一行阶段标签**，不是发给模型的指令正文；端应把它渲染成
+    夹注（"◎ goal · 执行 · 尝试 2/3 · 自动推进"）而**不是**用户气泡——
+    否则转录里会出现一大段用户从未说过的"提问"。缺省不出现该键，存量
+    消费者行为逐字节不变。
     """
     ev = {"type": "user_message", "text": text}
     if content is not None:
         ev["content"] = content
+    if synthetic:
+        ev["synthetic"] = True
     return ev
 
 
@@ -350,6 +361,24 @@ def serve_panels(panels: list[dict[str, Any]]) -> dict[str, Any]:
     全部消失（端清空面板区）。ticker 变化才广播（动画帧即天然变化源）。
     """
     return {"type": "panels", "panels": panels}
+
+
+def serve_goal(goal: dict[str, Any] | None) -> dict[str, Any]:
+    """serve 下行：goal 模式（三段式收敛）的状态快照。
+
+    ``goal`` 是 ``GoalSession.snapshot()`` 的原样投影（见 ``goal.py``），
+    另由 serve 补一个 ``turn_rounds``（**本回合**已跑的工具往返数——只有这样
+    面板上的 loop 计数在长回合里也是活的，而不是等回合结束才跳一次）。
+
+    这是**状态**不是增量：同一份快照重复下行毫无副作用，端收到即整体替换。
+    服务端按指纹去重（变化才广播），attach 时补发一次让迟到客户端与实时
+    一致。``goal=None`` = 目标已不在（收口 / 会话清空）→ 端清空目标卡。
+
+    刻意只带**事实**：阶段、尝试 n/3、回合 n/24、loop 轮数、契约、验收
+    标准、验证命令的实测结果。不猜百分比、不猜剩余时间——"还要多久"没人
+    知道，而"已经跑了多少轮"是实测值。
+    """
+    return {"type": "goal", "goal": goal}
 
 
 def serve_ask_user(
@@ -877,6 +906,14 @@ if __name__ == "__main__":
     _fl = serve_fleet([{"id": 1, "label": "find X", "subagent_type": "explore",
                         "status": "running", "tools_count": 2, "elapsed": 3}])
     assert _fl["type"] == "fleet" and _fl["agents"][0]["tools_count"] == 2
+    # goal 状态快照：null = 清空目标卡；快照原样携带（端不做语义推断）
+    _gs = serve_goal({"phase": "execute", "attempt": 1, "turn_rounds": 3})
+    assert _gs["type"] == "goal" and _gs["goal"]["turn_rounds"] == 3
+    assert serve_goal(None) == {"type": "goal", "goal": None}
+    # 合成回合：synthetic 是**可选**键（普通用户消息逐字节不变）
+    assert "synthetic" not in user_message("hi")
+    _us = user_message("◎ goal · 执行", synthetic=True)
+    assert _us["synthetic"] is True and _us["text"] == "◎ goal · 执行"
 
     # 容灾控制事件（第七组：checkpoint / interrupt / 资源闸 / 回合起止 / 恢复）
     _ck = checkpoint_event(

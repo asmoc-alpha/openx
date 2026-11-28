@@ -1058,3 +1058,231 @@ async def test_next_turn_resets_fleet_without_stale_broadcast(monkeypatch):
     # 本轮无子代理 → 无任何 fleet 事件（reset 后空快照与指纹一致，不广播）
     assert not any(e["type"] == "fleet" for e in ws.sent)
     session.stop()
+
+
+# ── goal 状态广播（web 目标卡数据源）──────────────────────────────
+
+
+class FakeGoal:
+    """假 GoalSession：只承载 serve 投影用到的面。
+
+    ``snapshot()`` / ``is_open`` / ``progress`` 就是 serve 读的全部——
+    状态机本身的正确性由 ``tests/services/test_goal_mode.py`` 保证，
+    这里只测"会话怎么把它投影成下行事件"。
+    """
+
+    def __init__(self, *, is_open=True, attempt=1, loop_rounds=0):
+        self.is_open = is_open
+        self.attempt = attempt
+        self.loop_rounds = loop_rounds
+        self.phase = "execute"
+
+    @property
+    def progress(self):
+        return f"执行 · 尝试 {self.attempt}/3"
+
+    def snapshot(self):
+        return {
+            "objective": "让 tests 全绿",
+            "state": "active" if self.is_open else "achieved",
+            "state_label": "进行中" if self.is_open else "已达成",
+            "phase": self.phase,
+            "phase_label": "执行",
+            "attempt": self.attempt,
+            "max_attempts": 3,
+            "turns": 2,
+            "max_turns": 24,
+            "loop_rounds": self.loop_rounds,
+            "gates": 1,
+            "clarified": "pytest 全绿",
+            "criteria": ["pytest 全绿"],
+            "verify": ["python -m pytest tests -q"],
+            "steps": ["跑一遍 pytest"],
+            "runs": [],
+            "attempts": [{"index": 1, "verdict": "", "runs": []}],
+            "summary": "",
+        }
+
+
+async def test_attach_snapshot_includes_open_goal():
+    """attach 补发开启中的目标：迟到客户端的目标卡与实时一致。"""
+    agent = FakeAgent()
+    agent.goal = FakeGoal(attempt=2, loop_rounds=9)
+    session = ServeSession(agent)
+    session.start()
+    ws = FakeWS()
+    client = session.attach(ws)
+    await _flush(client)
+
+    by_type = {e["type"]: e for e in ws.sent}
+    goal = by_type["goal"]["goal"]
+    assert goal["objective"] == "让 tests 全绿"
+    assert goal["attempt"] == 2 and goal["loop_rounds"] == 9
+    # 本回合实时轮次由 serve 补（attach 时还没开跑 → 0）
+    assert goal["turn_rounds"] == 0
+    session.stop()
+
+
+async def test_attach_omits_closed_goal():
+    """已收口的目标不进快照：``/clear`` 后新连接不该看到上一张旧卡。"""
+    agent = FakeAgent()
+    agent.goal = FakeGoal(is_open=False)
+    session = ServeSession(agent)
+    session.start()
+    ws = FakeWS()
+    client = session.attach(ws)
+    await _flush(client)
+    assert not any(e["type"] == "goal" for e in ws.sent)
+    session.stop()
+
+
+class _GoalPlanAgent(FakeAgent):
+    """回合里调 goal_plan：它把步骤原地写进 agent.todos，但工具名不叫 todo_write。"""
+
+    async def stream_run(self, text):
+        self.todos = [dict(t) for t in _PLAN]
+        yield ToolResultEvent(name="goal_plan", output="planned", is_error=False)
+        yield "planned"
+
+
+async def test_goal_plan_result_broadcasts_plan():
+    """goal_plan 收尾也要推执行计划——否则 goal 模式的面板永远是空的。"""
+    agent = _GoalPlanAgent()
+    session = ServeSession(agent)
+    session.start()
+    ws = FakeWS()
+    client = session.attach(ws)
+    await _flush(client)
+    ws.sent.clear()
+
+    session.submit("拆解一下")
+    await asyncio.sleep(0.05)
+    todo = [e for e in ws.sent if e["type"] == "todos"]
+    assert todo and todo[-1]["todos"] == _PLAN
+    session.stop()
+
+
+class _GoalToolAgent(FakeAgent):
+    """回合里调一个 goal 闸门工具（澄清/计划/比对之一）。"""
+
+    def __init__(self):
+        super().__init__()
+        self.goal = FakeGoal(attempt=1, loop_rounds=2)
+
+    async def stream_run(self, text):
+        self.goal.attempt = 2      # 闸门推进 + 阶段翻页
+        yield ToolResultEvent(name="goal_clarify", output="ok", is_error=False)
+        yield "done"
+
+
+async def test_goal_tool_result_broadcasts_goal():
+    """闸门收尾 → 目标快照广播（阶段翻页在面板上立刻可见）。"""
+    agent = _GoalToolAgent()
+    session = ServeSession(agent)
+    session.start()
+    ws = FakeWS()
+    client = session.attach(ws)
+    await _flush(client)
+    ws.sent.clear()
+
+    session.submit("推进")
+    await asyncio.sleep(0.05)
+
+    goals = [e for e in ws.sent if e["type"] == "goal"]
+    assert goals, "闸门推进后没有 goal 广播"
+    assert goals[-1]["goal"]["attempt"] == 2
+    session.stop()
+
+
+async def test_goal_broadcast_is_deduped():
+    """同一份快照不重复广播（指纹比较）；变了才发。"""
+    agent = FakeAgent()
+    agent.goal = FakeGoal(attempt=1)
+    session = ServeSession(agent)
+    session.start()
+    ws = FakeWS()
+    client = session.attach(ws)
+    await _flush(client)
+    ws.sent.clear()
+
+    session._broadcast_goal()
+    session._broadcast_goal()       # 内容未变 → 不重发
+    await _flush(client)
+    assert len([e for e in ws.sent if e["type"] == "goal"]) == 1
+
+    agent.goal.attempt = 3          # 阶段推进 → 内容变了 → 再发
+    session._broadcast_goal()
+    await _flush(client)
+    goals = [e for e in ws.sent if e["type"] == "goal"]
+    assert len(goals) == 2 and goals[-1]["goal"]["attempt"] == 3
+    session.stop()
+
+
+async def test_tool_round_drives_live_loop_count():
+    """工具轮次实时推高目标卡上的 loop 计数（turn_rounds）。"""
+    agent = FakeAgent()
+    agent.goal = FakeGoal(loop_rounds=5)
+    session = ServeSession(agent)
+    session.start()
+    ws = FakeWS()
+    client = session.attach(ws)
+    await _flush(client)
+    ws.sent.clear()
+
+    session.submit("跑一步")
+    await asyncio.sleep(0.05)
+
+    goals = [e for e in ws.sent if e["type"] == "goal"]
+    assert goals, "回合开跑后没有 goal 广播"
+    # FakeAgent 的 ToolStart/ToolResult 都标 round=1 → 实时轮次为 1
+    assert goals[-1]["goal"]["turn_rounds"] == 1
+    # 累计口径（已结束回合）没被当前回合污染
+    assert goals[-1]["goal"]["loop_rounds"] == 5
+    session.stop()
+
+
+# ── 合成回合（goal 在回合边界自己推进的那一拍）────────────────────
+
+
+async def test_synthetic_turn_is_meta_not_user_bubble():
+    """合成回合带 synthetic：文本是给人看的一行标签，不是指令正文。"""
+    agent = FakeAgent()
+    agent.goal = FakeGoal(attempt=2)
+    session = ServeSession(agent)
+    session.start()
+    ws = FakeWS()
+    client = session.attach(ws)
+    await _flush(client)
+    ws.sent.clear()
+
+    session.submit("【GOAL 2/3 — execute 执行】真实指令正文", synthetic=True)
+    await asyncio.sleep(0.05)
+
+    users = [e for e in ws.sent if e["type"] == "user_message"]
+    assert users, "合成回合没有 user_message 下行"
+    first = users[0]
+    assert first.get("synthetic") is True
+    assert first["text"].startswith("◎ goal · 执行 · 尝试 2/3")
+    # 指令正文绝不能漏到下行里（那是发给模型的，不是用户说的话）
+    assert "GOAL 2/3" not in first["text"]
+    session.stop()
+
+
+async def test_ordinary_turn_has_no_synthetic_key():
+    """普通用户消息逐字节不变（不引入噪声键）。"""
+    agent = FakeAgent()
+    agent.goal = FakeGoal()
+    session = ServeSession(agent)
+    session.start()
+    ws = FakeWS()
+    client = session.attach(ws)
+    await _flush(client)
+    ws.sent.clear()
+
+    session.submit("我的一句话")
+    await asyncio.sleep(0.05)
+
+    users = [e for e in ws.sent if e["type"] == "user_message"]
+    assert users and users[0]["text"] == "我的一句话"
+    assert "synthetic" not in users[0]
+    session.stop()

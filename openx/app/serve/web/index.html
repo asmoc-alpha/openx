@@ -190,6 +190,18 @@
           </div>
         </div>
 
+        <!-- goal 目标卡（goal 模式）：阶段 / 尝试 n/3 / loop 轮数 / 契约与
+             每条验证命令的实测结果。无目标时整块 hidden（服务端 goal=None
+             也会清空它）。数据来自 WS 的 goal 快照，端只渲染不推断。 -->
+        <div class="tp-section" id="goal-section" hidden>
+          <div class="tp-section-head">
+            <span class="tp-section-title">目标 / Goal</span>
+            <span class="tp-section-meta" id="goal-meta"></span>
+          </div>
+          <ul class="stat-rows" id="goal-stats"></ul>
+          <ul class="plan-list" id="goal-checks"></ul>
+        </div>
+
         <div class="tp-section">
           <div class="tp-section-head">
             <span class="tp-section-title">执行计划</span>

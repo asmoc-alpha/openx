@@ -9,7 +9,9 @@
      按 round 分轮）；状态与耗时来自 user_message / result / interrupted；
      等待闸门由 interaction 事件（permission / ask_user / plan）驱动。
      执行计划（``todos`` 快照）与子 agent（``fleet`` 快照）是**状态型
-     下行**，单独渲染为两块清单。
+     下行**，单独渲染为两块清单。goal 模式另有目标卡（``goal`` 快照）：
+     阶段 / 尝试 n/3 / loop 轮数 / 每条验证命令的实测结果——"目标推进到
+     哪一步"必须看得见，否则 goal 模式在浏览器里就只剩一个模式名。
    - 上下文：本会话**真实读/写过**的文件路径。路径由服务端从工具入参
      派生后随 tool_use 的 ``target`` 字段下发（读侧派生，绝不原样回传
      入参——write_file 的 content 可能含整个文件）。
@@ -33,7 +35,8 @@ const TaskPanel = {
   steps: [],      // 本轮步骤（回合开始清空）
   notes: [],      // 人工闸门留痕（interaction close：谁批了 / 超时 / 断流）
   awaiting: null, // 当前挂起的人工闸门 {kind, tool, detail, since}
-  todos: [],      // 执行计划（todo_write 全量快照：跨回合保持，新会话清空）
+  todos: [],      // 执行计划（todo_write / goal_plan 全量快照：跨回合保持，新会话清空）
+  goal: null,     // goal 模式目标快照（goal 事件：开启中才有，收口后由 null 清空）
   agents: [],     // 子 agent（task 委派快照：本轮委派，回合开始清空）
   context: [],    // 本会话文件引用（跨回合累积，最近使用的在前）
   usage: null,    // 最近一次 result 事件的累计 token 用量
@@ -268,6 +271,13 @@ const TaskPanel = {
     this.renderPlan();
   },
 
+  /** goal 事件 → 目标卡（快照是状态不是增量：null = 目标已不在，清空）。 */
+  onGoal(goal) {
+    this.goal = goal && typeof goal === "object" ? goal : null;
+    this.renderGoal();
+    this.renderPlan();     // 计划头行的"尝试 n/3"随目标一起变
+  },
+
   onFleet(list) {
     this.agents = Array.isArray(list) ? list : [];
     this.renderAgents();
@@ -282,6 +292,7 @@ const TaskPanel = {
     this.notes = [];
     this.awaiting = null;
     this.todos = [];
+    this.goal = null;
     this.agents = [];
     this.context = [];
     this.turn = { title: "", status: "idle", startedAt: 0, endedAt: 0, error: "" };
@@ -326,6 +337,7 @@ const TaskPanel = {
   render() {
     this.renderCurrentTask();
     this.renderSteps();
+    this.renderGoal();
     this.renderPlan();
     this.renderAgents();
     this.renderContext();
@@ -550,6 +562,114 @@ const TaskPanel = {
     return li;
   },
 
+  /** goal 目标卡：阶段 / 尝试 / **loop 轮数** / 契约与每条验证命令的实测。
+   *
+   *  只渲染服务端给的事实：
+   *  - ``attempt``（第几圈"计划→执行→比对"）与 ``turns``（消耗的回合数）、
+   *    ``loop_rounds``（已结束回合累计的工具往返）+ ``turn_rounds``（本回合
+   *    实时）是**三个不同口径**，分开标注，绝不加成一个唬人的大数；
+   *  - 验证命令的结果只认 ``runs[].ok``（服务端真跑退出码），没有记录就是
+   *    "未比对"（○），绝不猜成通过；
+   *  - 不猜百分比、不猜剩余时间——"还要多久"没人知道。 */
+  renderGoal() {
+    const section = $("goal-section");
+    if (!section) return;
+    const goal = this.goal;
+    if (!goal) {
+      section.hidden = true;
+      return;
+    }
+    section.hidden = false;
+    this._renderGoalStats(goal);
+    this._renderGoalChecks(goal);
+    const meta = $("goal-meta");
+    if (meta) {
+      meta.textContent = `${goal.state_label || goal.state || ""} · 尝试 `
+        + `${goal.attempt || 1}/${goal.max_attempts || 3}`;
+    }
+  },
+
+  /** 目标卡上半：目标 / 阶段 / loop / 回合 / 契约 / 结论（键值行）。 */
+  _renderGoalStats(goal) {
+    const host = $("goal-stats");
+    if (!host) return;
+    host.innerHTML = "";
+    const rows = [];
+    rows.push(["目标", goal.objective || "", "goal-obj"]);
+    const phase = goal.phase_label || goal.phase || "";
+    let where = phase || "—";
+    if (goal.state && goal.state !== "active") {
+      where = goal.state_label || goal.state;
+    }
+    rows.push(["阶段", where + ` · 尝试 ${goal.attempt || 1}/${goal.max_attempts || 3}`]);
+    // loop 次数：累计（已结束回合）+ 本轮（实时）——两个都报，不合并
+    const loop = Number(goal.loop_rounds) || 0;
+    const live = Number(goal.turn_rounds) || 0;
+    rows.push([
+      "loop",
+      live > 0 ? `${loop + live} 轮（本轮 ${live}）` : `${loop} 轮`,
+    ]);
+    if (goal.max_turns) rows.push(["回合", `${goal.turns || 0}/${goal.max_turns}`]);
+    if (goal.clarified) rows.push(["契约", goal.clarified]);
+    if (goal.summary) rows.push(["结论", goal.summary]);
+    for (const [k, v, cls] of rows) {
+      const li = el("li", "stat-row");
+      const kk = el("span", "stat-key");
+      kk.textContent = k;
+      const vv = el("span", "stat-val" + (cls ? " " + cls : ""));
+      vv.textContent = v;                       // 模型/用户文本：textContent
+      li.append(kk, vv);
+      host.appendChild(li);
+    }
+  },
+
+  /** 目标卡下半：验收标准 + 验证命令（✓ 实测通过 / ✕ 未通过 / ○ 未比对）。 */
+  _renderGoalChecks(goal) {
+    const host = $("goal-checks");
+    if (!host) return;
+    host.innerHTML = "";
+    const latest = new Map();
+    for (const run of goal.runs || []) {
+      if (run && run.command) latest.set(run.command, run);
+    }
+    const add = (text, mark, cls, sub, mono) => {
+      const li = el("li", "plan-item done");
+      const dot = el("span", "status-dot " + cls);
+      const body = el("div", "plan-body");
+      const title = el("div", "plan-title" + (mono ? " goal-check-command" : ""));
+      title.textContent = mark ? `${mark} ${text}` : text;   // textContent
+      body.appendChild(title);
+      if (sub) {
+        const row = el("div", "plan-sub");
+        row.textContent = sub;
+        body.appendChild(row);
+      }
+      li.append(dot, body);
+      host.appendChild(li);
+    };
+    (goal.criteria || []).forEach((item, i) => {
+      add(item, "□", "pending", `验收标准 ${i + 1}`);
+    });
+    (goal.verify || []).forEach((command) => {
+      const run = latest.get(command);
+      if (!run) {
+        add(command, "○", "pending", "未比对", true);
+      } else if (run.ok) {
+        add(command, "✓", "done", "已通过（退出码 0）", true);
+      } else {
+        add(command, "✕", "error", run.excerpt || "未通过", true);
+      }
+    });
+    // 历史轮次结论：第 n 轮通过 / 未通过（attempts 由状态机记录）
+    for (const past of goal.attempts || []) {
+      const verdict = past.verdict === "passed" ? "✓ 通过"
+        : past.verdict === "failed" ? "✕ 未通过" : "○ 未比对";
+      add(`第 ${past.index} 轮 · ${verdict}`,
+        "", past.verdict === "passed" ? "done"
+          : past.verdict === "failed" ? "error" : "pending", "");
+    }
+  },
+
   renderPlan() {
     const host = $("plan-list");
     const empty = $("plan-empty");
@@ -558,7 +678,17 @@ const TaskPanel = {
     host.innerHTML = "";
     const todos = this.todos;
     const done = todos.filter((t) => t.status === "completed").length;
-    if (meta) meta.textContent = todos.length ? `${done}/${todos.length}` : "";
+    if (meta) {
+      let text = todos.length ? `${done}/${todos.length}` : "";
+      // goal 模式下计划属于某一次尝试：把 "n/3" 挂在计数旁边，用户才知道
+      // 眼前这份清单是第几圈的计划（计划与目标在同一面板里，口径得对得上）
+      const goal = this.goal;
+      if (goal && goal.state === "active" && goal.attempt) {
+        text = text ? `${text} · 尝试 ${goal.attempt}/${goal.max_attempts || 3}`
+          : `尝试 ${goal.attempt}/${goal.max_attempts || 3}`;
+      }
+      meta.textContent = text;
+    }
     if (empty) empty.hidden = todos.length > 0;
 
     for (const t of todos) {

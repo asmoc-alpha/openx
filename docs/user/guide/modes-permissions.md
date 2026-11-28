@@ -59,6 +59,17 @@ mode you were in. Goals are never persisted across sessions, and goal mode is
 not available in single-shot / headless runs — there is nobody to confirm the
 contract with.
 
+**Watching a goal converge in the browser.** Under `openx serve` the task panel
+opens with a **goal card** that reports the same state `/goal` does in the
+terminal: current phase, attempt `n/3`, turns consumed, **loop count** (tool
+round trips — the accumulated total and the current turn's live count are shown
+separately, never merged into one impressive-looking number), the contract, and
+the latest measured result of every verification command (`✓` exit 0 / `✕`
+failed / `○` not compared yet). The steps `goal_plan` produces also land in the
+plan section, whose header names the attempt they belong to. Once the goal
+settles the card goes away — reloading the page will not resurrect a stale card
+from a past goal.
+
 **Notes.** Single-shot / headless runs (`openx "..."`) force auto mode so permission
 dialogs can't block on non-TTY stdin, and `enter_plan_mode` is disabled there — nobody
 can approve a plan, so the tool is not even offered to the model. Subagents snapshot the parent's mode at spawn
