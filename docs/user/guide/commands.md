@@ -17,7 +17,8 @@ All commands registered in the REPL (see `openx/cli/commands.py`):
 | `/model [<group>]` / `/model <group>:<role>` | List/switch model groups or set a role's model (`main`/`exec`/`mini`/`modal`) |
 | `/workspace <path>` | Change workspace directory |
 | `/auto-approve` | Toggle auto-approve mode |
-| `/mode [mode]` | Show or switch permission mode (manual / auto / plan) |
+| `/mode [mode]` | Show or switch permission mode (manual / auto / plan / goal) |
+| `/goal [objective\|off]` | Pursue an objective to verifiable completion: clarify the contract → plan/execute → compare by re-running the verification commands (3 failed comparisons = goal failed). No argument shows the phase/attempt state; `off` stops it |
 | `/explore` | Show project overview |
 | `/image <path>` | Load and analyze an image file |
 | `/clipboard` | Paste and analyze a clipboard screenshot |
@@ -79,5 +80,5 @@ SID=$(openx "analyze the auth module" --output-format json | jq -r .session_id)
 
 ## See also
 
-- [Modes & permissions](modes-permissions.md) — what `/mode` and `/auto-approve` control
+- [Modes & permissions](modes-permissions.md) — what `/mode`, `/goal` and `/auto-approve` control
 - [Sessions](sessions.md) — `--continue` / `--resume`

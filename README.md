@@ -22,8 +22,11 @@ code — with permission controls, sessions, subagents, workflows, and MCP suppo
 ## Features
 
 - 🧠 Agentic loop with parallel tool execution and automatic retry with backoff
-- 🛡️ Three permission modes: `manual` / `auto` / `plan` — a complex task switches into
-  plan mode on its own and hands you a plan to approve before anything is written
+- 🛡️ Four permission modes: `manual` / `auto` / `plan` / `goal` — a complex task switches
+  into plan mode on its own and hands you a plan to approve before anything is written;
+  `/goal <objective>` pursues an objective to **verifiable** completion (clarify the
+  contract → plan/execute → re-run the verification commands; three failed comparisons
+  end the goal)
 - 🤖 Subagents — builtin types plus custom `.openx/agents/*.md`, optional structured output
 - 🔁 Workflows — deterministic multi-agent orchestration in Python scripts
 - 🧩 Plugins — tools, commands, contexts and providers load and unload at runtime; the

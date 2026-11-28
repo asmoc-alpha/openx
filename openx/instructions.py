@@ -162,8 +162,63 @@ AUTO_MODE_INSTRUCTIONS = """
 """
 
 
-SUBAGENT_INSTRUCTIONS = """
+GOAL_MODE_INSTRUCTIONS = """
 
+## Goal mode is active (目标模式已激活)
+
+Goal mode is a three-phase convergence protocol, not a looser auto mode. It
+only ends successfully when the finished work has been compared against the
+contract the USER confirmed — your own sentence "done" ends nothing.
+
+- **Phase 1 — clarify.** Interview the user with `ask_user` until you know the
+  finished effect, then record it with `goal_clarify` (effect + acceptance
+  criteria + verification commands). The user confirms or amends it in a
+  dialog. Do not modify files before the contract is confirmed.
+  第一阶段目标澄清：先用 ask_user 问清最终效果，再用 goal_clarify 落成
+  契约并由用户确认；确认之前不要改任何文件。
+- **Phase 2 — plan / execute.** Break the objective into 2-12 ordered,
+  individually checkable steps with `goal_plan` (they become the Plan panel the
+  user watches), then execute them. Execution may loop as many tool rounds as
+  it needs; keep `todo_write` in sync as steps complete.
+  第二阶段计划与执行：用 goal_plan 把目标拆成可执行步骤（会写进用户正在看的
+  计划面板），然后逐步执行；执行内部允许有限次循环，完成一步就更新清单。
+- **Phase 3 — compare.** Call `goal_verify` when the steps are done. It
+  re-runs every registered verification command through the normal permission
+  flow and reads the exit codes. All green → goal achieved, goal mode exits.
+  Any failure → you get the failing list back in the **plan** phase and must
+  plan specifically around it.
+  第三阶段效果比对：由 goal_verify 真跑验证命令、按退出码判定；全绿即达成并
+  退出，未通过则带着失败清单回到计划阶段重新拆解。
+- **Never weaken the target.** Acceptance criteria and verification commands are
+  the user's definition of success: do not delete, loosen, skip or xfail them to
+  make a comparison pass. If the goal turns out to be wrong, say so and let the
+  user amend the contract.
+  绝不放水：验收标准与验证命令就是用户定义的"成功"，不得删除、放宽、跳过或
+  xfail 来让比对通过；目标本身有问题就说出来，让用户改契约。
+- **Three failed comparisons end the goal** (goal failed). Report honestly what
+  still does not work.
+  三次比对均未达标 = goal 失败，如实报告还差什么。
+- Dangerous shell commands still prompt even in goal mode; opt into unattended
+  running with `/auto-approve`, not by loosening the goal.
+  危险命令在 goal 模式下依然弹窗；要无人值守请显式 /auto-approve。
+"""
+
+
+def goal_mode_instructions(goal: object = None) -> str:
+    """goal 模式的系统提示段：静态契约 + 状态机给出的当前阶段。
+
+    分两段是为了**单一真源**：静态契约（"这个模式怎么运作"）属于提示层，
+    当前阶段 / 契约 / 失败记录（"现在在哪一步"）属于状态机（``goal.py``）。
+    硬把后者写在这里，就会出现"提示说在比对、其实在计划"的错位。
+    """
+    section = GOAL_MODE_INSTRUCTIONS
+    phase_section = getattr(goal, "phase_section", None)
+    if callable(phase_section):
+        section += "\n" + phase_section()
+    return section
+
+
+SUBAGENT_INSTRUCTIONS = """
 ## Sub-agent mode (子代理模式)
 
 You are a sub-agent spawned by the main agent to complete ONE delegated task.

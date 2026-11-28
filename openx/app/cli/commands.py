@@ -1208,28 +1208,115 @@ _MODE_MESSAGES = {
         "then presents its plan for approval via exit_plan_mode. "
         "计划模式：写入工具被禁用，探索完成后 agent 会提交计划供你审批。"
     ),
+    "goal": (
+        "Mode: goal — same permission flow as auto (dangerous commands still "
+        "ask), but the work follows a three-phase protocol: clarify the "
+        "contract → plan/execute → compare by re-running the verification "
+        "commands. Three failed comparisons end the goal. "
+        "目标模式：权限流同 auto；流程为「澄清契约 → 计划执行 → 跑验证命令比对」，"
+        "三次不达标即失败。"
+    ),
 }
 
 
-@register("mode", description="Show or switch permission mode (manual/auto/plan)")
+@register("mode", description="Show or switch permission mode (manual/auto/plan/goal)")
 async def _cmd_mode(agent, console, args):
     if not args:
         console.print_info(
-            f"Current mode: {agent.mode}. Usage: /mode [manual|auto|plan] — "
+            f"Current mode: {agent.mode}. Usage: /mode [manual|auto|plan|goal] — "
             f"manual: confirm every write (startup default); "
             f"auto: normal permission flow, dangerous commands always ask; "
-            f"plan: read-only + plan approval. 当前模式：{agent.mode}。"
+            f"plan: read-only + plan approval; "
+            f"goal: pursue an objective to verifiable completion (start it with "
+            f"/goal <objective>). 当前模式：{agent.mode}。"
         )
         return True
     target = args[0].strip().lower()
     if target not in _MODE_MESSAGES:
         console.print_warning(
-            f"Unknown mode {args[0]!r} — choose from: manual, auto, plan"
+            f"Unknown mode {args[0]!r} — choose from: manual, auto, plan, goal"
+        )
+        return True
+    # goal 需要一个目标才能进入：/mode goal 单独用等于给用户一句空话
+    if target == "goal":
+        console.print_warning(
+            "Goal mode needs an objective. Start it with: "
+            "/goal <what must be true when done>   "
+            "（goal 模式需要目标，请用 /goal <目标> 启动。）"
         )
         return True
     # set_mode 统一同步 executor 闸门 + schema 过滤 + 系统提示 + console 状态
     agent.set_mode(target)
     console.print_info(_MODE_MESSAGES[target])
+    return True
+
+
+_GOAL_OFF_WORDS = ("off", "stop", "cancel", "abort", "exit", "clear")
+
+
+@register(
+    "goal",
+    description="Pursue an objective to verifiable completion (clarify → plan → compare)",
+)
+async def _cmd_goal(agent, console, args):
+    """``/goal <objective>`` 开一条目标；``/goal`` 看状态；``/goal off`` 收口。
+
+    三段式收敛协议见 ``openx/goal.py``：①目标澄清（用户确认契约）→
+    ②计划制订/执行 → ③效果比对（真跑验证命令），未达标回到②，三次不过即
+    失败。命令本身只负责开关与状态展示——推进由 agent 在三道闸门工具之间
+    完成，用户既不必盯着，也无法用一句话绕过验收标准。
+    """
+    session = getattr(agent, "goal", None)
+    first = args[0].strip().lower() if args else ""
+
+    if first in _GOAL_OFF_WORDS:
+        if session is None or not session.is_open:
+            console.print_info(
+                "No goal is running. Start one with /goal <objective>."
+            )
+            return True
+        agent.end_goal("aborted", "stopped by the user")
+        console.print_info(
+            "Goal stopped — mode restored. 目标已中止，模式已还原。"
+        )
+        return True
+
+    if not args:
+        if session is None:
+            console.print_info(
+                "No goal yet. Usage: /goal <what must be true when done> — "
+                "the agent then clarifies the contract with you, plans the "
+                "steps, executes them, and finally RE-RUNS the verification "
+                "commands to compare the result with the contract "
+                "(3 failed comparisons = goal failed). "
+                "用法：/goal <目标>；随后 agent 会先与你确认目标契约，再拆解执行，"
+                "最后真跑验证命令比对效果；三次不达标即失败。"
+            )
+            return True
+        console.print_info(f"Goal: {session.state}")
+        for line in session.status_lines():
+            console.print_info(f"  {line}")
+        if session.is_open:
+            console.print_info(
+                "  /goal off stops it; the agent keeps advancing the phases on "
+                "its own.  流程由 agent 自动推进；/goal off 可随时中止。"
+            )
+        return True
+
+    objective = " ".join(args).strip()
+    try:
+        goal = agent.start_goal(objective)
+    except ValueError as exc:
+        console.print_warning(str(exc))
+        return True
+    console.print_info(
+        f"Goal mode ON — objective: {goal.objective}\n"
+        f"  ① 目标澄清：agent 会先问清最终效果，并用 goal_clarify 请你确认契约\n"
+        f"  ② 计划制订：拆成可执行步骤写入 Plan 面板，然后逐步执行\n"
+        f"  ③ 效果比对：goal_verify 真跑验证命令，未达标回到②（最多 3 次）\n"
+        f"  退出：/goal off   ·   状态：/goal   ·   "
+        f"无人值守请先 /auto-approve（危险命令仍会确认）"
+    )
     return True
 
 

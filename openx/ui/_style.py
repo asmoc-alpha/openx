@@ -56,6 +56,9 @@ MARK_INFO = "●"     # 信息 / 进行中（配 spinner 帧）
 MARK_PENDING = "○"  # 待办
 MARK_BULLET = "▸"   # 列表项 / 提示条目
 MARK_CURSOR = "❯"   # 输入提示符 / 菜单选中
+#: goal 模式的标记（"这个回合不是用户发起的，是目标在推进"）。与 ○ ● ❯
+#: 同族的几何字形——目标是一个"圈"，闭合了才算达成。
+MARK_GOAL = "◎"
 # 回合结束静态字形（对标 Claude Code 的 ✻）：与 spinner 家族同源——
 # 动画期逐帧走 SPIN_FRAMES，收束时停在 ✻。
 MARK_WORKING = "✻"

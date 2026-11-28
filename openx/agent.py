@@ -86,6 +86,14 @@ from .instructions import (
     STRUCTURED_OUTPUT_INSTRUCTIONS,
     detect_project_type,
     _CONFIG_FILES,
+    goal_mode_instructions,
+)
+from .goal import (
+    MAX_TURNS as GOAL_MAX_TURNS,
+    NUDGE_LIMIT as GOAL_NUDGE_LIMIT,
+    STATE_ABORTED as GOAL_ABORTED,
+    STATE_FAILED as GOAL_FAILED,
+    GoalSession,
 )
 from .llm import LLMClient, StreamDone
 from .mcp import MCPManager
@@ -110,6 +118,12 @@ from .services.interrupt import InterruptController
 from .tools.ask_user_tool import AskUserTool
 from .tools.mode_tools import ChooseModeTool
 from .tools.plan_tools import EnterPlanModeTool, ExitPlanModeTool
+from .tools.goal_tools import (
+    GOAL_TOOL_NAMES,
+    GoalClarifyTool,
+    GoalPlanTool,
+    GoalVerifyTool,
+)
 from .tools.plugin_tools import (
     ListPluginsTool,
     LoadPluginTool,
@@ -417,7 +431,7 @@ class OpenXAgent:
             self.hooks = HookRunner.load(str(self.workspace))
             self.hooks.session_id = self.session_id
 
-        # ── 权限模式（manual/auto/plan，唯一状态源）────────────────
+        # ── 权限模式（manual/auto/plan/goal，唯一状态源）────────────
         # 必须在 executor/schema/prompt 计算之前就位。启动默认 manual
         # （只读放行、写入逐项授权）；子代理**快照**派生时刻的父模式
         # （共享 console + rules，manual 父的子代理写入照样逐项弹窗）。
@@ -438,6 +452,16 @@ class OpenXAgent:
         # 注意：这是**启动期**开关，改动本身不触发重建；入口在起第一个回合
         # 之前设置（先于 set_mode / 任何 schema 计算），故无需重建。
         self.plan_entry_enabled: bool = True
+
+        # ── Goal 模式（三段式收敛，见 goal.py）──────────────────────
+        # ``_goal`` 是唯一状态源，mode == "goal" 当且仅当它 is_open —— 目标
+        # 活着就必须有模式在推进它，反之亦然（见 set_mode 的离开分支）。
+        self._goal: GoalSession | None = None
+        # 进入 goal 前的模式：退出时原样还原（镜像 _pre_plan_mode 的写法）
+        self._pre_goal_mode: str | None = None
+        # 一次性"合成回合"：/goal 起跑与阶段推进由它给出下一轮指令，入口
+        # 取用即清空（同 pending_resume 纪律）。**只由 agent 写**，入口只读。
+        self.pending_turn: str | None = None
 
         self.tool_executor = ToolExecutor(
             self.console, auto_approve=config.auto_approve,
@@ -627,6 +651,10 @@ class OpenXAgent:
             elif self._mode == "auto" and self.plan_entry_enabled:
                 # 计划入口不可用（headless）时连提都不提：工具本来就看不见
                 prompt += AUTO_MODE_INSTRUCTIONS
+            elif self._mode == "goal":
+                # goal 段的内容随**阶段/契约/失败记录**变化（不是每轮都变），
+                # 由状态机自己生成（见 goal.py::phase_section）
+                prompt += goal_mode_instructions(self._goal)
             # P-F 模型自产插件：编写契约**不再常驻**——它是 ``plugin-authoring``
             # 提示包（``prompt_packs.py``），目录在提示里、正文按需加载。
             # 契约体积不小，而"这轮并不需要写插件"才是绝大多数回合。
@@ -941,6 +969,11 @@ class OpenXAgent:
                 EnterPlanModeTool(self, self.console),
                 ExitPlanModeTool(self, self.console),
                 ChooseModeTool(self, self.console),
+                # Goal 模式的三道阶段闸门（澄清 / 计划 / 比对）：只在 goal
+                # 模式下可见，子代理天然拿不到（本块仅顶层执行）
+                GoalClarifyTool(self, self.console),
+                GoalPlanTool(self, self.console),
+                GoalVerifyTool(self, self.console),
                 TaskTool(self, self._subagent_specs),
                 WorkflowTool(self),
                 # 模型驱动装配元工具（P-A）：插件管理暴露给模型。list/help
@@ -1032,6 +1065,8 @@ class OpenXAgent:
           ToolExecutor 还有第二道防线）；
         - enter_plan_mode 仅 manual/auto 且 `plan_entry_enabled` 时可见
           （plan 下无意义；headless 无法审批计划，见该属性注释）；
+        - goal 的三个阶段闸门（goal_clarify/goal_plan/goal_verify）仅
+          goal 模式可见——别的模式下它们没有可推进的状态机；
         - manual/auto：其余工具全部可见（manual 只改变弹窗行为）。
         """
         return [
@@ -1050,6 +1085,7 @@ class OpenXAgent:
                         or not self.plan_entry_enabled
                     )
                 )
+                or (t.name in GOAL_TOOL_NAMES and self._mode != "goal")
             )
         ]
 
@@ -1080,13 +1116,13 @@ class OpenXAgent:
         self.tool_schemas = self._compute_tool_schemas()
         self._system_prompt = self._build_system_prompt()
 
-    # ── 权限模式（manual/auto/plan）──────────────────────────────
+    # ── 权限模式（manual/auto/plan/goal）─────────────────────────
 
-    _VALID_MODES = ("manual", "auto", "plan")
+    _VALID_MODES = ("manual", "auto", "plan", "goal")
 
     @property
     def mode(self) -> str:
-        """当前权限模式（唯一状态源）：manual / auto / plan。"""
+        """当前权限模式（唯一状态源）：manual / auto / plan / goal。"""
         return self._mode
 
     @property
@@ -1101,10 +1137,15 @@ class OpenXAgent:
         auto:   常规权限流 + 危险 shell 命令永远弹窗。
         plan:   ASK/DENY 工具 schema 隐藏 + executor 硬拦截；经
                 exit_plan_mode 审批退出。
+        goal:   与 auto 同一套闸门语义（常规权限流 + 危险命令恒弹窗），
+                区别在**流程**：三段式收敛由 goal.py 的状态机推进，三道阶段
+                闸门工具在此模式下才可见。进入前必须已有 goal session
+                （``/goal <objective>``），否则无从推进。
 
         auto_approve 的保存/还原**严格限定在 plan 进出**：进入 plan 时
         保存一次并强制关闭（审批必须走 exit_plan_mode），离开 plan 时
-        原样还原。manual 不动 auto_approve——闸门层直接忽略它。
+        原样还原。manual / goal 不动 auto_approve——闸门层按各自语义处理
+        （goal 想要无人值守请显式 ``/auto-approve``）。
 
         Enter/exit plan mode semantics are preserved from the old
         set_plan_mode; manual leaves auto_approve untouched (the gate
@@ -1113,6 +1154,10 @@ class OpenXAgent:
         if mode not in self._VALID_MODES:
             raise ValueError(
                 f"Unknown mode {mode!r}; choose from {self._VALID_MODES}"
+            )
+        if mode == "goal" and self._goal is None:
+            raise ValueError(
+                "goal mode needs an objective — start it with /goal <objective>"
             )
         # 进入 plan：保存 auto_approve（只在尚无保存值时记录——重复进入
         # 绝不覆盖最初的保存值）与来源模式，并强制关闭 auto_approve
@@ -1127,6 +1172,17 @@ class OpenXAgent:
             self.tool_executor.auto_approve = self._pre_plan_auto_approve
             self._pre_plan_auto_approve = None
             self._pre_plan_mode = None
+        # 进入 goal：记住来源模式（退出时原样还原）
+        if mode == "goal" and self._mode != "goal" and self._pre_goal_mode is None:
+            self._pre_goal_mode = self._mode
+        # 离开 goal：目标不再有模式推进它 → 收口为 aborted（不变量见
+        # __init__ 注释），合成回合槽一并清掉——否则下一轮会凭空冒出一段
+        # 属于已死目标的指令。
+        if mode != "goal" and self._mode == "goal":
+            self._pre_goal_mode = None
+            self.pending_turn = None
+            if self._goal is not None and self._goal.is_open:
+                self._goal.finish(GOAL_ABORTED, "goal mode exited")
         # 主动回切 manual（/mode manual）：复位 choose_mode 防重复闩，
         # 允许下一个变更任务再次询问 plan/auto
         if mode == "manual" and self._mode != "manual":
@@ -1146,6 +1202,98 @@ class OpenXAgent:
             self.set_mode("plan")
         elif self._mode == "plan":
             self.set_mode(self._pre_plan_mode or "auto")
+
+    # ── Goal 模式（三段式收敛，状态机见 goal.py）──────────────────
+    #
+    # agent 这一侧只做三件事：持有 session、在模式进出时保持不变量
+    # （mode == "goal" ⇔ session 还开着）、以及在**回合边界**推一拍。
+    # 阶段的推进本身住在三个闸门工具里——这里刻意不碰回合循环的内部
+    # （checkpoint / 取消 / 历史并入的语义一概不动）。
+
+    @property
+    def goal(self) -> GoalSession | None:
+        """当前 goal session（没有则 None；收口后仍保留供 /goal 回看）。"""
+        return self._goal
+
+    @property
+    def goal_active(self) -> bool:
+        """goal 是否正在推进（``/goal`` 状态面板与展示层用）。"""
+        return self._goal is not None and self._goal.is_open
+
+    def start_goal(self, objective: str) -> GoalSession:
+        """``/goal <objective>``：开一条新目标，从 ①目标澄清 起跑。
+
+        ``pending_turn`` 立刻装上澄清指令——入口（REPL / serve）在下一拍取走
+        它并直接开跑，用户不必再打一遍"开始吧"。
+        """
+        text = " ".join(str(objective or "").split())
+        if not text:
+            raise ValueError("goal objective is empty")
+        if self._parent is not None:
+            raise ValueError("sub-agents cannot run goal mode")
+        if self._goal is not None and self._goal.is_open:
+            # 已有目标：旧目标先收口（"被新目标替代"也是中止的一种）
+            self._goal.finish(GOAL_ABORTED, "replaced by a new goal")
+        self._goal = GoalSession(objective=text)
+        if self._mode != "goal":
+            self.set_mode("goal")
+        self.pending_turn = self._goal.clarify_prompt()
+        return self._goal
+
+    def end_goal(self, state: str = GOAL_ABORTED, summary: str = "") -> None:
+        """收口目标并退出 goal 模式（模式回到进入前的那个）。
+
+        幂等：已收口的 session 不会被二次改写；不在 goal 模式时只收口不改模式
+        ——``/clear``、``/goal off`` 与三个闸门工具都走这一个出口。
+        """
+        goal = self._goal
+        if goal is not None and goal.is_open:
+            goal.finish(state, summary)
+        if self._mode == "goal":
+            self.set_mode(self._pre_goal_mode or "auto")
+
+    def refresh_goal_prompt(self) -> None:
+        """阶段变了 → 重建系统提示（下一轮请求即生效，见 _sync_system_message）。"""
+        self._system_prompt = self._build_system_prompt()
+
+    def take_pending_turn(self) -> str | None:
+        """取走一次性合成回合（取用即清空，同 ``_consume_resume`` 纪律）。"""
+        pending = self.pending_turn
+        self.pending_turn = None
+        return pending
+
+    def goal_after_turn(self) -> None:
+        """一个回合**正常完成**后的那一拍（唯一的驱动器）。
+
+        判据只用 ``gates``：闸门工具成功一次就 +1。于是"这个回合推进了没有"
+        是个可观测的事实，而不是靠模型自述：
+
+        - 推进过 → 下一拍给出**当前阶段**的指令（如比对失败后回到计划）；
+        - 没推进 → 提醒一次（``NUDGE_LIMIT`` 次封顶，超了判失败）；
+        - 目标已收口（达成/失败/中止）→ 什么都不做。
+
+        只从 ``run()`` / ``stream_run()`` 的正常收尾调用——取消与中断路径
+        不经过这里，checkpoint 语义因此完全不受影响。
+        """
+        goal = self._goal
+        if goal is None or not goal.is_open or self._mode != "goal":
+            return
+        goal.turns += 1
+        if goal.turns > GOAL_MAX_TURNS:
+            self.end_goal(GOAL_FAILED, f"exceeded {GOAL_MAX_TURNS} goal turns")
+            return
+        advanced = goal.gates > goal.gates_checked
+        goal.gates_checked = goal.gates
+        if advanced:
+            self.pending_turn = goal.prompt_for_current_phase()
+            return
+        if goal.nudge():
+            self.pending_turn = goal.nudge_prompt()
+            return
+        self.end_goal(
+            GOAL_FAILED,
+            f"phase {goal.label} made no progress in {GOAL_NUDGE_LIMIT} turns",
+        )
 
     # ── 生命周期（MCP，Phase 9）─────────────────────────────────
 
@@ -1331,7 +1479,12 @@ class OpenXAgent:
         - 计划新鲜度计数归零——新会话的第一轮不该带着上一份清单的"过期"
           印记（``todos`` 已空，``todos_stale`` 本就是假，这里只是别留脏值
           给下一次计划造成假过期）。
+        - **goal 目标收口**：目标属于这个会话，历史清了就没有"用户确认过的
+          契约"可依，留着它只会让下一轮在无契约的状态下比对。``/clear`` 因此
+          等价于一次 ``/goal off``（模式还原 + 目标标为 aborted）。
         """
+        if self._goal is not None and self._goal.is_open:
+            self.end_goal(GOAL_ABORTED, "conversation cleared")
         self.history.clear()
         self.todos.clear()
         self._todo_rounds_since_write = 0
@@ -2086,9 +2239,13 @@ class OpenXAgent:
         usage_start = self.session_token_usage()
         t_start = time.time()
         try:
-            return await self._run_inner(user_message, resume=resume)
+            result = await self._run_inner(user_message, resume=resume)
         finally:
             self._emit_turn_usage(usage_start, t_start)
+        # Goal 模式的回合边界那一拍（只在**正常**收尾后推进；异常/取消
+        # 走 finally 之外，checkpoint 与中断语义一概不动）
+        self.goal_after_turn()
+        return result
 
     async def _run_inner(
         self,
@@ -2414,6 +2571,9 @@ class OpenXAgent:
                 state, new_turn, turn_llm, progress
             ):
                 yield chunk
+            # 回合正常收口 → Goal 模式的回合边界那一拍（取消/中断不经过
+            # 这里：异常从上面的 await 抛出，控制流直接进 except/finally）
+            self.goal_after_turn()
         except (asyncio.CancelledError, GeneratorExit):
             # 已收口的回合不重复并入（``committed`` 由循环体置位）。
             # 只并入历史、不动 checkpoint：端层的 flush_checkpoint 紧随

@@ -16,7 +16,8 @@ REPL 中注册的全部命令（见 `openx/cli/commands.py`）：
 | `/model [<组>]` / `/model <组>:<角色>` | 列出/切换模型组，或设置某角色模型（main/exec/mini/modal） |
 | `/workspace <path>` | 更换工作区目录 |
 | `/auto-approve` | 开关自动批准模式 |
-| `/mode [mode]` | 查看或切换权限模式（manual / auto / plan） |
+| `/mode [mode]` | 查看或切换权限模式（manual / auto / plan / goal） |
+| `/goal [目标\|off]` | 把目标推进到**可验证的达成**：澄清契约 → 计划执行 → 真跑验证命令比对（三次不达标即失败）。不带参数显示阶段/尝试次数；`off` 中止 |
 | `/explore` | 显示项目概览 |
 | `/image <path>` | 加载并分析图片文件 |
 | `/clipboard` | 粘贴并分析剪贴板截图 |
@@ -72,5 +73,5 @@ SID=$(openx "analyze the auth module" --output-format json | jq -r .session_id)
 
 ## 参见
 
-- [模式与权限](modes-permissions.zh.md)——`/mode` 与 `/auto-approve` 控制什么
+- [模式与权限](modes-permissions.zh.md)——`/mode`、`/goal` 与 `/auto-approve` 控制什么
 - [会话](sessions.zh.md)——`--continue` / `--resume`

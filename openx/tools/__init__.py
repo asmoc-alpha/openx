@@ -20,6 +20,7 @@ from .todo_tools import TodoWriteTool
 from .web_tools import WebFetchTool, WebSearchTool
 from .ask_user_tool import AskUserTool
 from .plan_tools import ExitPlanModeTool
+from .goal_tools import GoalClarifyTool, GoalPlanTool, GoalVerifyTool
 from .subagent_tool import TaskTool, build_child_agent
 from .task_tools import TaskOutputTool, TaskStopTool
 from .workflow_tool import WorkflowTool
@@ -43,6 +44,9 @@ __all__ = [
     "WebSearchTool",
     "AskUserTool",
     "ExitPlanModeTool",
+    "GoalClarifyTool",
+    "GoalPlanTool",
+    "GoalVerifyTool",
     "TaskTool",
     "build_child_agent",
     "TaskOutputTool",

@@ -67,6 +67,7 @@ openx/
 │   │   ├── ask_user_tool.py # ask_user
 │   │   ├── plan_tools.py  # enter_plan_mode, exit_plan_mode
 │   │   ├── mode_tools.py  # choose_mode (manual → auto/plan choice)
+│   │   ├── goal_tools.py  # goal_clarify, goal_plan, goal_verify (goal-mode phase gates)
 │   │   ├── task_tools.py  # task_output, task_stop
 │   │   ├── subagent_tool.py # task (delegates to a subagent)
 │   │   ├── workflow_tool.py # workflow (runs orchestration scripts)

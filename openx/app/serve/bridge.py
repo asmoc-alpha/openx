@@ -331,7 +331,7 @@ class ServeConsole:
 
     @property
     def mode(self) -> str:
-        """当前权限模式（manual / auto / plan）。"""
+        """当前权限模式（manual / auto / plan / goal）。"""
         return self._mode
 
     @mode.setter

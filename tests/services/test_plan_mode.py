@@ -17,7 +17,12 @@ from openx.llm import StreamDone
 from openx.permissions import Permission, PermissionRules
 from openx.services.tool_executor import ToolExecutor
 from openx.tools.base import Tool, ToolResult
+from openx.tools.goal_tools import GOAL_TOOL_NAMES
 from openx.tools.plan_tools import ExitPlanModeTool
+
+#: 非 goal 模式下恒不可见的工具名（goal 的三道阶段闸门）。可见性断言用
+#: ``set(agent.tools) - HIDDEN_OUTSIDE_GOAL`` 表达，别把注册表当成"能看见什么"。
+HIDDEN_OUTSIDE_GOAL = set(GOAL_TOOL_NAMES)
 
 
 # ── Fakes ────────────────────────────────────────────────────────
@@ -172,7 +177,7 @@ class TestSchemaFiltering:
         agent.set_plan_mode(True)
         agent.set_plan_mode(False)
         # 恢复后：每个注册工具都重新可见
-        assert _schema_names(agent) == set(agent.tools)
+        assert _schema_names(agent) == set(agent.tools) - HIDDEN_OUTSIDE_GOAL
         assert agent.plan_mode is False
 
 
@@ -260,8 +265,11 @@ class TestExitPlanModeTool:
         assert result.success
         assert "approved" in result.output
         assert agent.plan_mode is False
-        # schema 恢复：除 choose_mode（仅 manual 可见）外所有工具重新可见
-        assert _schema_names(agent) == set(agent.tools) - {"choose_mode"}
+        # schema 恢复：除 choose_mode（仅 manual 可见）与 goal 三道闸门
+        # （仅 goal 模式可见）外所有工具重新可见
+        assert _schema_names(agent) == (
+            set(agent.tools) - {"choose_mode"} - HIDDEN_OUTSIDE_GOAL
+        )
         # Claude-Code 式：批准后自动执行
         assert agent.tool_executor.auto_approve is True
         assert agent.console.mode == "auto"
@@ -313,12 +321,14 @@ class TestModeCommand:
         assert agent.mode == "auto" and agent.plan_mode is False
         assert console.mode == "auto"
         assert agent.tool_executor.auto_approve is True  # 还原起始值
-        assert _schema_names(agent) == set(agent.tools) - {"choose_mode"}
+        assert _schema_names(agent) == (
+            set(agent.tools) - {"choose_mode"} - HIDDEN_OUTSIDE_GOAL
+        )
 
         # → manual：choose_mode 重新可见
         await handle_slash_command("mode", agent, console, ["manual"])
         assert agent.mode == "manual"
-        assert _schema_names(agent) == set(agent.tools)
+        assert _schema_names(agent) == set(agent.tools) - HIDDEN_OUTSIDE_GOAL
 
     @pytest.mark.asyncio
     async def test_no_args_shows_current_mode(self, tmp_path, monkeypatch):

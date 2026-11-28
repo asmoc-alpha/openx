@@ -103,9 +103,10 @@ class ToolExecutor:
         # Phase 5 hooks：PreToolUse 可阻断工具调用（在 prepare 里），
         # PostToolUse 仅通知（在 execute_prepared 里）。默认 None → 零行为变化。
         self.hooks = hook_runner
-        # 权限模式（manual/auto/plan）——与 agent.mode 镜像，prepare 闸门据此
+        # 权限模式（manual/auto/plan/goal）——与 agent.mode 镜像，prepare 闸门据此
         # 分流：plan 硬拦截写入类；manual 对写入类强制逐项弹窗（绕过规则/
-        # 白名单/auto_approve）；危险命令（is_high_risk）任何模式永远弹窗。
+        # 白名单/auto_approve）；goal 与 auto 同闸门（区别在流程，见 goal.py）；
+        # 危险命令（is_high_risk）任何模式永远弹窗。
         # plan_mode 构造参数保留兼容：True 等价 mode="plan"。
         self.mode: str = mode or ("plan" if plan_mode else "auto")
         # Phase 8：rules 缺省 → 从 settings.json 全新加载（顶层 agent 语义）；

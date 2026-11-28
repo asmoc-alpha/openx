@@ -221,7 +221,7 @@ def status_toolbar(console) -> AnyFormattedText:
 
     def _toolbar() -> AnyFormattedText:
         mode = console._mode
-        mode_cls = "class:accent" if mode in ("auto", "plan", "manual") \
+        mode_cls = "class:accent" if mode in ("auto", "plan", "manual", "goal") \
             else "class:warn"
         i_tok = fmt_tokens(console._input_tokens_view)
         o_tok = fmt_tokens(console._output_tokens_view)

@@ -669,6 +669,8 @@ class ServeSession:
                 self.broadcast(self._result_event(
                     started, error=f"slash dispatch failed: {type(e).__name__}: {e}"
                 ))
+            # `/goal` 起跑后的第一拍（目标澄清指令）由 agent 交回，排进队列
+            self._advance_goal()
             return
         # ── UserPromptSubmit 用户钩子（对齐 CLI REPL，Phase 5）─────
         # 提示词送达模型之前的最后一道关卡：策略钩子可整条驳回本次提问
@@ -753,6 +755,33 @@ class ServeSession:
                 self._broadcast_fleet(force=True)
             self._live_user = None
             self._live_events = []
+        # 回合正常收口 → Goal 模式的下一拍（阶段推进 / 未推进提醒）。
+        # 打断路径下 agent 不会写入 pending_turn，这里取到的就是 None，
+        # 因此打断后绝不会凭空起一轮。
+        self._advance_goal()
+
+    def _advance_goal(self) -> None:
+        """把 agent 交回的合成回合排进队列（goal 三段式的下一拍）。
+
+        与 CLI REPL 同一条纪律：推进指令由 agent 在回合边界写入
+        （``goal_after_turn``），端只负责送进去。先广播一行阶段提示，免得
+        浏览器里凭空冒出一大段指令正文却没有任何解释。
+        """
+        take = getattr(self.agent, "take_pending_turn", None)
+        if not callable(take):
+            return
+        pending = take()
+        if not pending:
+            return
+        goal = getattr(self.agent, "goal", None)
+        progress = goal.progress if goal is not None else ""
+        try:
+            self.broadcast(protocol.text_delta(
+                f"◎ goal · {progress} · 自动推进 / auto"
+            ))
+        except Exception:  # noqa: BLE001 - 提示失败不影响回合
+            _log.debug("goal phase announce failed", exc_info=True)
+        self.submit(pending)
 
     async def _run_slash_command(self, text: str, started: float) -> None:
         """web 端斜杠命令：CLI 注册表分发 → 捕获输出 → 广播成一条回复。

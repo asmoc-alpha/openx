@@ -2,7 +2,8 @@
 
 七站固定序（序即不变量）：
 
-    ① 硬拒绝      plan 模式写操作 / choose_mode 防线 / 存储 deny 规则
+    ① 硬拒绝      plan 模式写操作 / choose_mode 防线 / goal 闸门越界 /
+                  存储 deny 规则
     ② 自声明      permission level -> 默认 Verdict（auto_allowed 白名单
                   折入本站的 per-call 默认值）
     ③ 高危强制    is_high_risk -> 抬到至少 ASK（后续各站不得降宽）
@@ -15,6 +16,11 @@
                   的抬严**（已存规则永不放宽危险，序保证）
     ⑦ 用户裁决    弹窗/远程批准（prompter 注入，UI 不进内核）；fail-
                   closed：prompter 异常向外传播，调用方落成拒绝
+
+mode 的语义（goal 与 auto 同闸门，区别在**流程**不在权限）：goal 走
+``auto`` 一套折叠——常规权限流 + 高危命令恒弹窗；它多出来的只是"三道阶段
+闸门工具仅 goal 可用"这条①站硬拒绝，以及产物由 ``goal.py`` 的三段式状态机
+推进（澄清 → 计划/执行 → 比对，三次不过即失败）。
 
 半格折叠：除⑥外各站只紧不松（``min()`` 抬严）；⑥是唯一可放宽站。
 每次裁决（含放行）产一条 ``permission_decision`` 事件经注入的内核
@@ -69,6 +75,12 @@ class Adjudication:
 # prompter 签名：async (call, permission) -> (approved, remember)
 Prompter = Callable[[GateCall, Any], Awaitable[tuple]]
 
+#: goal 模式的三道阶段闸门（真源在 ``openx/tools/goal_tools.GOAL_TOOL_NAMES``）。
+#: 这里按名字硬编码而非 import：内核不依赖 tools 层（那层会牵进 rich / ui /
+#: console，破坏 TCB 的依赖方向）——与本站已经硬编码 choose_mode /
+#: enter_plan_mode / exit_plan_mode 的现有做法一致，口径由两处测试对齐。
+_GOAL_TOOL_NAMES = ("goal_clarify", "goal_plan", "goal_verify")
+
 # ratchet 签名：payload -> None。安全棘轮收紧的唯一出口由调用方接线
 # （executor 接 ``kernel.emit_decision``）——决策落**全局账本**，与晋升/
 # 退场/回滚同族（§3.2）。与 prompter 同款 DI：内核只裁决，不碰 UI/存储。
@@ -107,8 +119,8 @@ class Guard:
         mode = self._mode()
         trace: list[dict] = []
 
-        # ① 硬拒绝：plan 模式写操作 / choose_mode 防线 / 存储 deny 规则。
-        # exit_plan_mode 是审批出口本身，按名字豁免（同现状）。
+        # ① 硬拒绝：plan 模式写操作 / choose_mode 防线 / goal 闸门越界 /
+        # 存储 deny 规则。exit_plan_mode 是审批出口本身，按名字豁免（同现状）。
         perm = tool.permission
         if (
             mode == "plan"
@@ -135,6 +147,15 @@ class Guard:
                 reason=f"enter_plan_mode is only available in manual/auto mode "
                        f"(current mode: {mode}). In plan mode, submit the plan "
                        f"with exit_plan_mode.",
+            )
+        # goal 的三道阶段闸门（澄清/计划/比对）只在 goal 模式下存在：别的
+        # 模式里没有可推进的状态机，调用它们只能是模型记错了模式。名字集合
+        # 从 tools 层取（schema 过滤与本站共用一个真源）。
+        if name in _GOAL_TOOL_NAMES and mode != "goal":
+            return self._final(
+                call, Verdict.DENY, trace, mode, station="hard_deny",
+                reason=f"{name} only exists in goal mode (current mode: {mode}). "
+                       f"Continue in the current mode.",
             )
         stored = self._rules().check(name, call.args_summary)
         if stored == PermissionLevel.DENY:

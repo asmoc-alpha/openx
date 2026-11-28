@@ -33,6 +33,7 @@ from ...image import (
 from ...instructions import ProjectInfo
 from ...services.streaming import StreamingService
 from ...ui._components.dialogs import TuiInputNeeded
+from ...ui._style import MARK_GOAL
 from ...ui.console import Console
 from .commands import handle_slash_command, _sync_skill_commands
 
@@ -81,9 +82,19 @@ async def run_interactive(agent: OpenXAgent, console: Console) -> None:
             console.show_startup(ProjectInfo(), instructions_loaded=instructions_loaded)
 
         while True:
-            # Messages queued during a previous stream are sent first; only
-            # when the queue is empty do we block on a fresh prompt.
-            if console._input_queue:
+            # 取输入的优先级：Goal 合成回合 → 上轮流式期排队的跟进消息 →
+            # 交互式提示。合成回合排在最前，是因为目标没推进时先干别的，
+            # 只会让三段式状态机悬空一拍（指令由 agent 在回合边界写入，
+            # 见 goal_after_turn）。
+            pending_turn = agent.take_pending_turn()
+            synthetic = pending_turn is not None
+            if synthetic:
+                user_input = pending_turn
+                # 上一回合留下的输入框仍在屏幕上：先擦掉，给阶段提示腾位置
+                console.clear_input_frame()
+            elif console._input_queue:
+                # Messages queued during a previous stream are sent first;
+                # only when the queue is empty do we block on a fresh prompt.
                 user_input = console._input_queue.pop(0)
                 # The previous stream left a frame on screen; clear it so the
                 # banner can take its place (no fresh prompt was drawn).
@@ -114,7 +125,15 @@ async def run_interactive(agent: OpenXAgent, console: Console) -> None:
             # previous content; the banner is the user's question, echoed
             # above the model's answer.
             console._console.print()
-            console.print_sent_message(user_input)
+            if synthetic:
+                # 合成回合不是用户说的话：打一行阶段提示，**绝不**伪装成
+                # 用户横幅（横幅的语义是"这条是我发的"）。
+                console.raw.print(
+                    f"[bold cyan]{MARK_GOAL} Goal[/bold cyan]"
+                    f"[dim] · {_goal_progress(agent)} · 自动推进 / auto[/dim]"
+                )
+            else:
+                console.print_sent_message(user_input)
 
             # ── slash commands ──────────────────────────────────────
             if user_input.startswith("/"):
@@ -198,6 +217,12 @@ def _clear_interrupt(agent: Any) -> None:
             pass
 
 
+def _goal_progress(agent: Any) -> str:
+    """goal 进度一行（``目标澄清 · 尝试 1/3``）；没开目标时为空串。"""
+    goal = getattr(agent, "goal", None)
+    return goal.progress if goal is not None else ""
+
+
 def _make_display(agent: OpenXAgent, console: Console, request: str = ""):
     """流式显示后端的选择：全屏 TUI（``--tui``）或行内 ``Live``。
 
@@ -211,9 +236,14 @@ def _make_display(agent: OpenXAgent, console: Console, request: str = ""):
 
     ``request``：本轮用户请求原文，两个界面都拿它当 **Plan 头行的计划标题**
     （``ui/_deck.plan_queue`` 的 ``goal``）——计划是为一件事做的，面板顶着的
-    就该是那件事。
+    就该是那件事。goal 模式下改挂目标本身（``◎ <objective>``）：计划一旦存在
+    （``goal_plan`` 把步骤写进 todos），用户要一直看得见的是"我在为什么而干"，
+    而不是某个阶段的指令原文。
     """
     app = getattr(console, "_tui", None)
+    goal = getattr(agent, "goal", None)
+    if goal is not None and goal.is_open:
+        request = f"{MARK_GOAL} {goal.objective}"
     common = dict(
         input_tokens=agent.total_input_tokens,
         todos_provider=lambda: agent.todos,

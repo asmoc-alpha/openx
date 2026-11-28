@@ -65,6 +65,7 @@ openx/
 │   │   ├── ask_user_tool.py # ask_user
 │   │   ├── plan_tools.py  # enter_plan_mode、exit_plan_mode
 │   │   ├── mode_tools.py  # choose_mode（manual → auto/plan 选择）
+│   │   ├── goal_tools.py  # goal_clarify、goal_plan、goal_verify（goal 模式阶段闸门）
 │   │   ├── task_tools.py  # task_output、task_stop
 │   │   ├── subagent_tool.py # task（委托给 subagent）
 │   │   ├── workflow_tool.py # workflow（运行编排脚本）

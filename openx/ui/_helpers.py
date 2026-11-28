@@ -134,7 +134,7 @@ def status_text(mode: str, input_tokens: int = 0,
     """
     i_tok = fmt_tokens(input_tokens)
     o_tok = fmt_tokens(output_tokens)
-    mode_style = ACCENT if mode in ("auto", "plan", "manual") else "yellow"
+    mode_style = ACCENT if mode in ("auto", "plan", "manual", "goal") else "yellow"
     text = Text.from_markup(
         f"  [{mode_style}]{mode}[/{mode_style}]"
         f"  [{DIM}]·[/{DIM}]"

@@ -30,6 +30,7 @@ from openx.llm import StreamDone
 from openx.permissions import Permission, PermissionLevel, PermissionRules
 from openx.services.tool_executor import ToolExecutor
 from openx.tools.base import Tool, ToolResult
+from openx.tools.goal_tools import GOAL_TOOL_NAMES
 
 
 # ── Fakes ────────────────────────────────────────────────────────
@@ -186,7 +187,8 @@ class TestDefaultMode:
         names = _schema_names(agent)
         # manual 不过滤 schema——写入工具可见（仅弹窗行为不同）
         assert {"write_file", "shell", "choose_mode", "enter_plan_mode"} <= names
-        assert names == set(agent.tools)
+        # goal 的三道阶段闸门是唯一例外：它们只在 goal 模式存在
+        assert names == set(agent.tools) - set(GOAL_TOOL_NAMES)
 
     def test_child_inherits_parent_mode_snapshot(self, tmp_path):
         from openx.agent import OpenXAgent

@@ -118,6 +118,37 @@ class TestHardDeny:
         adj = await g.gate(call(FakeTool(), args={"file_path": "x.py"}, summary="x.py"))
         assert not adj.approved and "stored deny rule" in adj.reason
 
+    async def test_goal_gates_only_inside_goal_mode(self):
+        """goal 的三道阶段闸门（澄清/计划/比对）在别的模式下没有状态机可推。"""
+        # 与 tools 层共用同一份名字口径（那里是真源）
+        from openx.tools.goal_tools import GOAL_TOOL_NAMES
+
+        for name in GOAL_TOOL_NAMES:
+            for mode in ("manual", "auto", "plan"):
+                g, _, _, _ = make_guard(mode=mode)
+                adj = await g.gate(call(FakeTool(), name=name))
+                assert not adj.approved, f"{name} 不该在 {mode} 下放行"
+                assert "only exists in goal mode" in adj.reason
+            g_goal, _, _, _ = make_guard(mode="goal")
+            adj_goal = await g_goal.gate(call(FakeTool(), name=name))
+            assert adj_goal.approved, name
+
+    async def test_goal_mode_denies_mode_negotiation_tools(self):
+        """goal 模式里 choose_mode / enter_plan_mode 都无意义（模式已定）。"""
+        g, _, _, _ = make_guard(mode="goal")
+        for name in ("choose_mode", "enter_plan_mode"):
+            adj = await g.gate(call(FakeTool(), name=name))
+            assert not adj.approved, name
+
+    async def test_goal_mode_uses_auto_permission_flow(self):
+        """goal 与 auto 同闸门：常规流放行，高危命令照样弹窗。"""
+        g, _, prompts, _ = make_guard(mode="goal", auto_approve=True)
+        adj = await g.gate(call(FakeTool(PermissionLevel.ASK, auto=True)))
+        assert adj.approved and not prompts
+        g2, _, prompts2, _ = make_guard(mode="goal", auto_approve=True)
+        adj2 = await g2.gate(call(FakeTool(PermissionLevel.ASK, risk=True)))
+        assert adj2.approved and len(prompts2) == 1  # 高危恒弹窗
+
 
 # ── ②③⑤⑥ 折叠序 ────────────────────────────────────────────────
 
