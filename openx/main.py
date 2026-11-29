@@ -312,6 +312,46 @@ def _import_serve() -> tuple:
     return ServeConsole, run_serve
 
 
+def _resolve_interface(args: argparse.Namespace, *, tty: bool) -> None:
+    """裁决本次进程走哪套界面：就地改 ``args.inline``，不返回、不退出。
+
+    ``--tui`` 是无操作兼容别名；真正决定走哪套界面的是 ``--inline``。两标志
+    同传时 ``--inline`` 优先（显式选择行内的意图更具体），警告一句而不报错
+    ——组合脚本不因别名被废而崩。
+
+    ``--serve`` 与单次查询（prompt）**不是**要排除的组合。两者各有自己的
+    输出通道（Web 服务 / 给脚本读的 stdout），并且在 ``main`` 里先于界面分派
+    被分流，根本进不了 TUI；把它们判成"与 TUI 互斥"会让 ``openx serve`` 和
+    ``openx "fix it"`` 直接 exit 2（CI 里必踩），而它们从来没打算要 TUI。
+    所以终端检查只覆盖"要真起 TUI"的路径：无 serve、无 prompt、也没选行内。
+    显式 ``--tui`` 混在这两条里只提醒一句它被忽略。
+
+    ``tty`` 作为参数传入（而非在函数里读 ``sys.stdin.isatty()``）是为了让
+    优先级表可以被单测穷举——判 tty 的真实调用点在 ``main``。
+    """
+    if args.inline and args.tui:
+        print(
+            "Warning: --tui is a no-op alias now; --inline wins.",
+            file=sys.stderr,
+        )
+    if args.inline:
+        return
+    if args.serve or args.prompt:
+        if args.tui:
+            print(
+                "Warning: --tui is ignored with --serve or a prompt.",
+                file=sys.stderr,
+            )
+        return
+    if not tty:
+        print(
+            "Warning: the TUI needs an interactive terminal; "
+            "falling back to the inline REPL.",
+            file=sys.stderr,
+        )
+        args.inline = True
+
+
 def _run_tui(agent: OpenXAgent, console: Console, *, explicit: bool = False) -> None:
     """全屏 TUI 入口：惰性导入 Textual，依赖缺失时按入口给不同的出路。
 
@@ -382,33 +422,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         )
         args.resume = None
 
-    # ── 界面守卫：全屏 TUI 是默认界面，必须独占一个真终端 ────────
-    # ``--tui`` 是无操作兼容别名；真正决定走哪套界面的是 ``--inline``。
-    # 两标志同传时 ``--inline`` 优先（显式选择行内的意图更具体），警告
-    # 一句而不报错——组合脚本不因别名被废而崩。
-    if args.inline and args.tui:
-        print(
-            "Warning: --tui is a no-op alias now; --inline wins.",
-            file=sys.stderr,
-        )
-    # 互斥检查（serve / 单次查询）只对"将走 TUI"的人生效；tty 检查在
-    # 非 TTY 下回落行内（那两个路径的输出去向不同，混用只会产出半截
-    # 界面）。
-    if not args.inline:
-        if args.serve or args.prompt:
-            print(
-                "Error: the TUI cannot be combined with --serve or a prompt. "
-                "Add --inline for the inline REPL, or drop the prompt.",
-                file=sys.stderr,
-            )
-            sys.exit(2)
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            print(
-                "Warning: the TUI needs an interactive terminal; "
-                "falling back to the inline REPL.",
-                file=sys.stderr,
-            )
-            args.inline = True
+    # ── 界面裁决：全屏 TUI 是默认界面，但只对交互式路径生效 ──────
+    _resolve_interface(args, tty=sys.stdin.isatty() and sys.stdout.isatty())
 
     # ── First-run check: modelGroups ─────────────────────────────
     # 模型/凭据只来自 settings.json 的 modelGroups；未配置（无激活组）→

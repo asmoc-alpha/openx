@@ -729,9 +729,13 @@ a click (`Tab` still walks the focus chain; a focused title still toggles on
   instead. If `textual` itself is missing, the default path likewise falls
   back with a warning, while an explicit `--tui` fails with exit 2 and an
   install hint.
-- The TUI is mutually exclusive with `--serve` and with a one-shot prompt
-  argument — those surfaces own stdout in ways a full-screen app cannot share
-  (use `--inline` with a prompt if you need the inline surface).
+- **`--serve` and a one-shot prompt are other surfaces, not conflicts.** Both
+  own their output channel (a web server; stdout for scripts and CI) and `main`
+  dispatches them *before* the interface is chosen, so they never enter the TUI.
+  The terminal check above therefore only covers the interactive path — a
+  prompt in CI, or `openx serve` in a container without a TTY, runs as asked.
+  An explicit `--tui` alongside them is ignored with a warning; `--inline` still
+  forces the inline REPL.
 - **The Agents panel navigates by cycling, not by a two-step select.** `Ctrl+O` /
   `Alt+0…9` / clicking a row reach the subagent detail view (see [Agent detail
   view](#agent-detail-view)); what is still missing is the inline surface's

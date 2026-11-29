@@ -90,6 +90,22 @@ and `/release-notes`.
   entries — otherwise it would find nothing collapsed among the live blocks and
   look broken. `/clear` drops the chunks and their bookkeeping with everything
   else.
+- **`openx serve` and `openx "fix it"` stopped being errors.** When the TUI was
+  still opt-in (`--tui`) it made sense to refuse a combination that mixed a
+  full-screen app with another surface owning stdout. Promoted to the *default*
+  interface, the same test inverted: `not args.inline` no longer means "the user
+  asked for the TUI", it means "the user did not type `--inline`" — so both
+  `openx serve` and every single-shot prompt exited 2 with "the TUI cannot be
+  combined with --serve or a prompt", including the CI-friendly
+  `openx "task" --output-format json` and the commands the `--help` epilog itself
+  recommends. The interface decision now lives in `_resolve_interface(args, tty=)`
+  (so the priority table is unit-testable without a terminal): serve and a prompt
+  are *other surfaces*, dispatched before the interface is ever chosen, and the
+  non-TTY fallback applies only to the path that really starts the TUI — a prompt
+  in CI or `openx serve` in a TTY-less container just runs. An explicit `--tui`
+  alongside them is ignored with one warning instead of killing the command, and
+  `--inline` still wins as before. `tests/test_main_interface_guard.py` pins the
+  whole table.
 
 ## 0.1.42 — The plan says what it is for, and the picker stops counting
 
