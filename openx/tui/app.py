@@ -62,6 +62,7 @@ from ..ui._deck import status_paren
 from ..ui._style import ACCENT, spin_glyph
 from .blocks import StatusLine, ThinkingBlock, UserMessage
 from .deck import DeckSource, DeckView, DetailView, FollowTail
+from .driver import driver_class
 from .frozen import FrozenChunk, FrozenEntry, entries_from
 from .history import PromptHistory
 from .modals import (
@@ -99,6 +100,27 @@ def _is_blank(renderable: Any) -> bool:
     if isinstance(renderable, Text):
         return not renderable.plain.strip()
     return False
+
+
+def _subtree_widget_count(widget: Any) -> int:
+    """``widget`` 子树里的控件数（**不含它自己**）。
+
+    封顶的记账必须用这个数而不是 ``len(children)``：滚动一步的成本 ∝ 控件
+    总数（Textual 会整树重排两次，见 ``tui/frozen.py``），而一个
+    ``Collapsible`` 是 4 个控件、``ToolGroupBlock`` 更多——按子控件记账
+    等于把上限虚高 2.5 倍。迭代写法（不用递归）：转录动辄几百个节点，而
+    这个函数在每个排空拍（30Hz）都会被调用一次。
+    """
+    total = 0
+    stack = list(widget.children)
+    while stack:
+        node = stack.pop()
+        total += 1
+        try:
+            stack.extend(node.children)
+        except Exception:
+            continue   # 未挂载/已摘除的节点：不算它下面的
+    return total
 
 
 class RichEntry(Static):
@@ -385,17 +407,45 @@ class OpenXTui(App[None]):
     #: deck 刷新间隔（秒）：与行内 ``Live`` 的 5Hz 同节拍——deck 里的转帧、
     #: 子代理耗时、插件面板（``refresh_hz`` 默认 5）都按这个节奏走。
     DECK_INTERVAL = 0.2
-    #: 转录「活控件」软上限：超过就把**最旧的已完成回合**冻成静态块。
-    #: 数量来自实测：Textual 每次滚动会整树重排一次（见 ``tui/frozen.py``
-    #: 的表），200 个控件上下是每步 ~2ms 的量级，再往下就开始能感觉到。
-    FREEZE_SOFT_LIMIT = 220
-    #: 冻结后回落到的目标（留出余量：否则每写一行都要再冻一次）
-    FREEZE_TARGET = 150
+    #: 转录「活控件」软上限——**单位是控件数，不是转录的直接子控件数**。
+    #: 这条判据曾经按 ``len(#transcript.children)`` 去比，而一个
+    #: ``Collapsible`` 本身就是 4 个控件（Collapsible + 标题 + Contents + 正文），
+    #: 于是"220"实际放行了 470-530 个控件。滚动成本的真实自变量是控件数
+    #: （见 ``tui/frozen.py`` 的表），按子控件计就是让上限虚高 2.5 倍。
+    #: 数值来自实测（``tools/bench_scroll.py``，120×40，逐步计时
+    #: ``Compositor._arrange_root``）：斜率约 **3.2 µs/控件**，即 150 控件
+    #: ≈0.5 ms/步、470 控件 ≈1.5 ms/步、750 控件 ≈2.4 ms/步。
+    FREEZE_SOFT_LIMIT = 150
+    #: 冻结后回落到的目标（同样是控件数）：留出余量，否则每写一行都要再冻一次
+    FREEZE_TARGET = 100
     #: 每个冻结块装多少个原控件（≈2 回合）。块太大则点一次展开要重渲更多行，
     #: 太小则块数本身又把控件数带回去。
     FREEZE_CHUNK = 32
+    #: 一个冻结块最多并进多少条目（≈12 回合）。重建行表是 O(entries)，一块
+    #: 塞下整段历史会让 ``Ctrl+R`` / 改窗口宽度一次算到历史尽头去。
+    FREEZE_ENTRIES_PER_CHUNK = 96
+    #: 一个冻结块最多占多少**终端行**（≈20 屏）。并块的真实预算是它：一块
+    #: 历史的绘制成本 ∝ 行数，条目数只是个粗估（note 一行、diff 四十行）。
+    #: 只按块数封顶（不设行预算）会并出 1900 条 / 5000 行的巨块——实测那块
+    #: 单次绘制 110 ms，滚动立刻一步一顿，比不并更糟。
+    FREEZE_LINES_PER_CHUNK = 800
+    #: 冻结块总数上限：超了就把最旧的两块合成一块。块本身也是控件，只冻不并
+    #: 的话块数随会话线性增长（240 回合 42 块），封顶就永远追不上底座。
+    #: 行预算先到就停（块数封顶让位于行预算）：多留几块是 3.2 µs/块，
+    #: 挤成一块巨块是几十毫秒/次重绘。
+    FREEZE_MAX_CHUNKS = 6
 
     def __init__(self, *, demo: bool = False, **kwargs: Any) -> None:
+        # 键协议裁剪（输入法可输入中文的前提）：Textual 默认要 flag 25 =
+        # 消歧义 + **全部键改走 CSI-u** + 关联文本，只实现了前者的终端没有
+        # 承载 IME 上屏文本的位置，表现为"敲不进去字"。这里换成只要消歧义
+        # （Shift+Enter 仍可用，裸文本回到 UTF-8）。见 ``.driver``。
+        # 传 None 时**不能**把参数塞进去：``driver_class=None`` 就是框架
+        # "自选驱动"的语义，但 Windows/导入失败时本平台该拿到 None 之外
+        # 什么都不做，故先判空再 setdefault。
+        platform_driver = driver_class()
+        if platform_driver is not None:
+            kwargs.setdefault("driver_class", platform_driver)
         super().__init__(**kwargs)
         self.sink_queue = SinkQueue()
         #: 流式回合的事件通道（``TuiStream`` 投递，``StreamView`` 消费）
@@ -606,7 +656,11 @@ class OpenXTui(App[None]):
         if children is None:
             children = list(self._transcript.children)
         total = len(children)
-        if total < self.FREEZE_SOFT_LIMIT:
+        # **成本的自变量是控件数，不是子控件数**：一个 Collapsible 值 4 个控件，
+        # 按 len(children) 比阈值就是让上限虚高 2.5 倍（旧判据实测放到 470-530
+        # 个控件，滚一步 4.5-9ms）。这里数整棵转录子树的控件。
+        remaining = _subtree_widget_count(self._transcript)
+        if remaining < self.FREEZE_SOFT_LIMIT:
             return
         try:
             # 用户正在上翻回看时不动手：釜底抽薪会让视口跳一下。判据用
@@ -619,7 +673,6 @@ class OpenXTui(App[None]):
             return   # 布局未就绪（首帧）：下一拍再说
 
         limit = min(self._freeze_upto, total)
-        remaining = total
         pending = self._freezing & set(children)   # 上一拍已冻、还没摘掉的
         self._freezing = pending
         runs: list[list[Any]] = []
@@ -629,7 +682,9 @@ class OpenXTui(App[None]):
             nonlocal remaining, run
             if run:
                 runs.append(run)
-                remaining -= len(run) - 1   # N 个控件 → 1 个冻结块
+                # N 个控件 → 1 个冻结块。并进既有的块时这一笔是白赚的，
+                # 这里宁可少算（多冻一点点），也不让上限被高估。
+                remaining += 1
                 run = []
 
         for child in children[:limit]:
@@ -641,6 +696,7 @@ class OpenXTui(App[None]):
                 flush()          # 横幅：不冻，但它是天然的段落边界
                 continue
             run.append(child)
+            remaining -= 1 + _subtree_widget_count(child)   # 摘掉它省下的控件数
             if len(run) >= self.FREEZE_CHUNK:
                 flush()
         flush()
@@ -653,6 +709,12 @@ class OpenXTui(App[None]):
 
         顺序与 ``ToolGroupBlock`` 折入同一条纪律：先 ``mount(chunk,
         before=run[0])`` 再逐个 ``remove()``——一次布局生效，中间不闪。
+
+        **能并就并**：紧挨着前一块冻结块时把条目并进它，而不是新挂一块。
+        块本身也是控件，只冻不并的话块数随会话线性增长（实测 240 回合 42
+        块），而滚动成本 ∝ 控件总数——那等于给封顶装了一个会长大的底座。
+        并到 ``FREEZE_ENTRIES_PER_CHUNK`` 为止，然后另起一块（重建行表是
+        O(entries)，一块塞下整段历史会让 ``Ctrl+R``/改宽度一次算到历史尽头）。
         """
         if self._tui_closed:
             return
@@ -660,8 +722,16 @@ class OpenXTui(App[None]):
             entries = entries_from(run)
             if not entries:
                 continue
+            target = self._chunk_before(run[0])
             try:
-                self._transcript.mount(FrozenChunk(entries), before=run[0])
+                if (
+                    target is not None
+                    and target.entry_count + len(entries)
+                    <= self.FREEZE_ENTRIES_PER_CHUNK
+                ):
+                    target.absorb(entries)
+                else:
+                    self._transcript.mount(FrozenChunk(entries), before=run[0])
             except Exception:
                 continue   # 控件已被别处摘掉（`/clear` 撞上冻结拍）：跳过
             for widget in run:
@@ -671,8 +741,58 @@ class OpenXTui(App[None]):
                     widget.remove()
                 except Exception:
                     pass
+        self._merge_chunks()
         # 挂进来的块要等下一帧才量得出高度：跟一次、下一帧再确认一次
         self._pin_tail()
+
+    def _chunk_before(self, widget: Any) -> Optional[FrozenChunk]:
+        """``widget`` 前面（跳过已记账待摘的）最近的一个兄弟，若它是冻结块则返回。"""
+        try:
+            siblings = list(widget.parent.children)
+            index = siblings.index(widget)
+        except Exception:
+            return None
+        for sibling in reversed(siblings[:index]):
+            if sibling in self._freezing:
+                continue   # 本轮刚交出去、remove() 还没生效的
+            return sibling if isinstance(sibling, FrozenChunk) else None
+        return None
+
+    def _merge_chunks(self) -> None:
+        """冻结块超出预算 → 把最旧的相邻两块并成一块。
+
+        历史只会往后长，块数却必须原地不动：并掉最旧的两块，条目不丢、顺序
+        不变、行表按新条目重算（点击照旧命中正确的那一条）。
+
+        两条预算各管一头，缺一条就有一头失控：
+
+        - 顶部 ``FREEZE_MAX_CHUNKS``：**块数**必须封顶，否则块本身也是控件，
+          封顶在追一个会长大的底座；
+        - 每块 ``FREEZE_LINES_PER_CHUNK``：**行数**必须封顶，否则"块数封顶"
+          会靠把历史全塞进一块来实现——那一块每次重绘要把几千行重新渲染
+          一遍（实测 110 ms），滚一步就顿一下。行预算先到就停止合并，多留
+          几块（每块 3.2 µs）远比留一块巨块（每次几十毫秒）便宜。
+        """
+        if self._tui_closed:
+            return
+        chunks = [c for c in self._transcript.children if isinstance(c, FrozenChunk)]
+        while len(chunks) > self.FREEZE_MAX_CHUNKS:
+            for index in range(len(chunks) - 1):
+                keep, drop = chunks[index], chunks[index + 1]
+                if (
+                    keep.line_count + drop.line_count
+                    > self.FREEZE_LINES_PER_CHUNK
+                ):
+                    continue   # 这一对合起来太厚：看下一对（老的比新的厚）
+                try:
+                    keep.absorb(drop.drain_entries())
+                    drop.remove()
+                except Exception:
+                    return   # 布局正在拆：下一拍再说，绝不从冻结路径上抛
+                chunks = chunks[:index + 1] + chunks[index + 2:]
+                break
+            else:
+                return   # 每一对都超行预算：块数就此打住，别再往里塞
 
     def _active_scroller(self) -> VerticalScroll:
         """当前"看得见"的滚动面：详情开着就是它，否则是转录。
@@ -719,12 +839,18 @@ class OpenXTui(App[None]):
         最后一块要等下一个布局周期才进视野。判据是
         :attr:`FollowTail.following`，不是"量一下离底多远"（后者在 mount 与
         layout 之间必然读出满屏距离，旧的实现据此就再也不跟了）。
+
+        ``immediate=True`` 是必须的：默认的 ``scroll_end(animate=False)`` 只是
+        **登记**一个"下一次刷新后滚到底"的回调。那一拍之后用户滚动一格，登记
+        的回调照样执行、把视口拽回底部，``watch_scroll_y`` 再把 ``following``
+        复位成 True——表现是"滚轮第一格白滚"。实测（120×40、120 回合）四次里
+        有两次被拽回去。立即滚 + 判据在调用时读，就没有跨拍的旧账。
         """
         try:
             scroller = self._active_scroller()
             if not getattr(scroller, "following", True):
                 return   # 用户已上翻：不打断
-            scroller.scroll_end(animate=False)
+            scroller.scroll_end(animate=False, immediate=True)
         except Exception:
             pass  # 布局未就绪（首帧）→ 下一拍再贴底
 
@@ -1117,9 +1243,18 @@ class OpenXTui(App[None]):
 
         提交即清空输入行（内容不属于"历史输入框"，它作为用户回合重绘在
         转录里）并把这一条记进历史——空行不记，相邻重复也不记。
+
+        **只认主输入行**：模态屏（``TextScreen``）里用的是同一个
+        ``PromptEditor`` 控件，弹窗里按 Enter 发出的也是同一条
+        ``Submitted``，Textual 的消息冒泡照样把它送到这里（弹窗 ⇒ 屏幕 ⇒
+        App）。那不是用户回合——若不按来源过滤，``/config`` 敲的模型 id、
+        ``ask_user`` 的 "Other" 答案都会被塞进 ``_input_q``，弹窗一关就
+        凭空当作提问再推理一次（用户报的 "配置成功但又问了一遍"）。
         """
         text = event.value
         editor = self.query_one("#prompt", PromptEditor)
+        if event.editor is not None and event.editor is not editor:
+            return  # 弹窗内输入框的提交：属于那个弹窗，不进用户回合
         editor.load_text("")
         # 提交后菜单即收（候选已应用或命令已定型）
         menu = self.query_one("#slash-menu", SlashMenu)

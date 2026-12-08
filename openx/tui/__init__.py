@@ -19,6 +19,8 @@
   斜杠菜单键位）。
 - :mod:`openx.tui.history` —— 输入历史存储（与行内 REPL 共用
   ``~/.openx/history``，不 import textual，可无 GUI 单测）。
+- :mod:`openx.tui.driver` —— 终端键协议裁剪（把 Textual 的 kitty flag 收窄到
+  消歧义，输入法才送得进中文；开关是 ``OPENX_TUI_KEYS``）。
 - :mod:`openx.tui.modals` —— 模态弹窗（权限 ASK / 计划批准 / ``ask_user``）。
 - :mod:`openx.tui.app` —— app 主体：排空、输入缝、按键、演示脚本。
 

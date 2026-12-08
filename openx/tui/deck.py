@@ -459,11 +459,17 @@ class FollowTail(VerticalScroll):
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
-        # 用户自己滚回底部 → 恢复跟随（与框架 ``_check_anchor`` 的判据同义）
+        # 用户自己滚回底部 → 恢复跟随（与框架 ``_check_anchor`` 的判据同义）。
+        #
+        # 容差只吸收**亚行**噪声（``scroll_y`` 是浮点，锚定时可能落在
+        # max−0.0003）。曾经写成 ``max_scroll_y - 1``，那是整整一行：滚轮在
+        # 底部往上滚一格正好落到 max−1，于是这一格既不算"用户接管"（判据
+        # 判它还在底部），又立刻被重新锚定拉回底部——表现是"滚轮第一格没
+        # 反应"，得连滚两格才动得起来。
         if (
             not self._following
             and self.max_scroll_y > 0
-            and new_value >= self.max_scroll_y - 1
+            and new_value >= self.max_scroll_y - 0.5
         ):
             self._following = True
             self._sync_anchor()

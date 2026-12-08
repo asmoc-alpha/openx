@@ -29,6 +29,7 @@ pytest.importorskip("textual", reason="--tui 依赖 textual")
 from openx.config import OpenXConfig                                    # noqa: E402
 from openx.tui.app import OpenXTui                                      # noqa: E402
 from openx.tui.modals import (                                           # noqa: E402
+    _OTHER,
     ChoiceScreen,
     TextScreen,
     ask_user_options,
@@ -523,6 +524,118 @@ class TestMenuBridge:
                 assert not list(app.query("#transcript Static"))
         finally:
             console.detach_tui()
+
+
+# ── 5b. 弹窗里的 Enter 绝不能变成一次用户回合（/config 回归）────────
+
+
+class _Recorder:
+    """``PromptHistory`` 替身：只记 ``add``，不碰 ~/.openx/history。"""
+
+    def __init__(self) -> None:
+        self.added: list[str] = []
+
+    def add(self, text: str) -> bool:
+        self.added.append(text)
+        return True
+
+
+class TestModalSubmitIsNotAUserTurn:
+    """``/config`` 敲的模型 id 被当成下一条提问、弹窗关掉就再推理一次。
+
+    根因：``TextScreen`` 用的是**同一个** ``PromptEditor`` 控件，它 post 的
+    ``PromptEditor.Submitted`` 与主输入行毫无二致，Textual 又把它一路冒泡到
+    App 的 ``on_prompt_editor_submitted``——那里把它当用户回合塞进
+    ``_input_q``（还顺手写进输入历史）。主循环下一拍 ``ask()`` 立刻取到这条
+    "提问"，于是配置成功的同时模型又被问了一遍。
+    """
+
+    async def test_answer_does_not_land_in_prompt_queue(self):
+        console = _console()
+        app = OpenXTui()
+        console.attach_tui(app)
+        try:
+            async with app.run_test(size=(100, 34)) as pilot:
+                task = asyncio.create_task(
+                    console.ask_text_async("Main model: "))
+                await _settle(pilot)
+                assert isinstance(_modal(app), TextScreen)
+                for ch in "gpt-5":
+                    await pilot.press(ch)
+                await pilot.press("enter")
+                assert await asyncio.wait_for(task, 5) == "gpt-5"
+                await _settle(pilot)
+                assert app._input_q.empty(), "弹窗答案泄漏成用户回合"
+                assert console._input_queue == []
+        finally:
+            console.detach_tui()
+
+    async def test_answer_is_not_written_to_prompt_history(self):
+        app = OpenXTui()
+        recorder = _Recorder()
+        app._history = recorder
+        async with app.run_test(size=(100, 34)) as pilot:
+            task = asyncio.create_task(app.ask_text("API key"))
+            await _settle(pilot)
+            for ch in "sk-test":
+                await pilot.press(ch)
+            await pilot.press("enter")
+            assert await asyncio.wait_for(task, 5) == "sk-test"
+            await _settle(pilot)
+            assert recorder.added == [], "弹窗答案进了 ↑↓ 历史"
+
+    async def test_other_branch_of_ask_user_is_also_clean(self):
+        """``ask_user`` 的 "Other" 走同一条 ``ask_text``——同一条泄漏。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 34)) as pilot:
+            task = asyncio.create_task(app.ask_question(
+                "Which?", [{"label": "Alpha"}], multi_select=False))
+            await _settle(pilot)
+            screen = _modal(app)
+            others = [i for i, (_lbl, val) in enumerate(screen._options)
+                      if val == _OTHER]
+            assert others, "没有 Other 入口"
+            for _ in range(others[0]):
+                await pilot.press("down")
+            await pilot.press("enter")
+            await _settle(pilot)
+            for ch in "custom answer":
+                await pilot.press(ch)
+            await pilot.press("enter")
+            assert await asyncio.wait_for(task, 5) == "custom answer"
+            await _settle(pilot)
+            assert app._input_q.empty(), "Other 分支的答案泄漏成用户回合"
+
+    async def test_main_prompt_still_reaches_the_queue(self):
+        """过滤只按来源认控件，主输入行的提问照旧进 ``_input_q``。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 34)) as pilot:
+            for ch in "hi":
+                await pilot.press(ch)
+            await pilot.press("enter")
+            await _settle(pilot)
+            assert app._input_q.get_nowait() == "hi"
+
+    async def test_modal_submit_is_stopped_at_the_screen(self):
+        """源头也截断：弹窗自己 ``event.stop()``，不指望 App 侧兜底。"""
+        app = OpenXTui()
+        async with app.run_test(size=(100, 34)) as pilot:
+            task = asyncio.create_task(app.ask_text("name"))
+            await _settle(pilot)
+            seen: list[str] = []
+            original = app.on_prompt_editor_submitted
+
+            def _spy(event):
+                seen.append(event.value)
+                return original(event)
+
+            app.on_prompt_editor_submitted = _spy  # type: ignore[method-assign]
+            for ch in "abc":
+                await pilot.press(ch)
+            await pilot.press("enter")
+            assert await asyncio.wait_for(task, 5) == "abc"
+            await _settle(pilot)
+            assert seen == [], "弹窗提交不该冒泡到 App 的输入缝"
 
 
 # ── 6. 未迁移入口：干净报错（绕过异步入口的绊线）──────────────────

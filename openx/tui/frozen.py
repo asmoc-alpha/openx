@@ -39,8 +39,9 @@ import io
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence
 
-from rich.console import Console, Group
+from rich.console import Console
 from rich.padding import Padding
+from rich.segment import Segment
 from rich.text import Text
 from textual import events
 from textual.widgets import Static
@@ -105,12 +106,26 @@ class _Banner:
             yield line
 
 
-def _line_count(renderable: Any, console: Console) -> int:
-    """一个 renderable 在给定宽度下占几个终端行（至少 1）。"""
-    try:
-        return max(1, len(console.render_lines(renderable, pad=False)))
-    except Exception:
-        return 1   # 量不出来时按 1 行算：点击精度差一点，好过整块画不出来
+class _RenderedRows:
+    """**已经渲染好**的行（``Segment``），交给 Rich 只做拼接与裁剪。
+
+    为什么要有这一层（实测，不是洁癖）：冻结条目里最贵的是答案的
+    ``Markdown`` 对象——Rich 每次绘制它都要**重新解析整段 Markdown**。
+    同样 23 行内容，``Console.render_lines(Markdown)`` 要 1.31 ms，而回放
+    已经算好的 ``Segment`` 只要 0.04 ms（**33 倍**）。冻结块里一条历史就
+    只有一个 ``Static``，它每次重绘都要把所有条目的行渲染一遍——一块装进
+    1900 条历史时，单次绘制 110 ms，正是"长会话滚一步一顿"的来源。
+
+    所以冻结时**渲染一次**，把行留下来；之后每帧只是把行原样吐出去。
+    """
+
+    __slots__ = ("_segments",)
+
+    def __init__(self, segments: list[Any]) -> None:
+        self._segments = segments
+
+    def __rich_console__(self, console: Console, options: Any) -> Any:
+        yield from self._segments
 
 
 @dataclass
@@ -138,6 +153,10 @@ class FrozenEntry:
     #: 条目前的空行数（活块的 ``margin-top``；用户横幅是 1，其余是 0）。
     #: 不带上它的话冻结会凭空少一行——内容整体上移一格。
     margin_top: int = 0
+    #: 预渲染缓存（见 :meth:`rows`）：宽度、折叠态、行内容三者一起失效
+    _cached_width: int = field(default=-1, repr=False, compare=False)
+    _cached_collapsed: bool = field(default=False, repr=False, compare=False)
+    _cached_rows: list = field(default_factory=list, repr=False, compare=False)
 
     @property
     def collapsible(self) -> bool:
@@ -149,6 +168,33 @@ class FrozenEntry:
             return False
         self.collapsed = not self.collapsed
         return True
+
+    def rows(self, width: int) -> list[list[Any]]:
+        """本条内容在 ``width`` 下渲染好的行（每行是 ``Segment`` 列表）。
+
+        缓存键是 ``(宽度, 折叠态)``：折叠态变了行数就变（正文进来/出去），
+        宽度变了折行就变，两者任一不同都必须重渲。命中缓存时一行都不重算
+        ——这是"重排一次、绘制很多次"的支点：``FrozenChunk`` 每次重绘（滚动
+        每帧都会发生）只是把这里的行原样吐出去。
+        """
+        if (
+            self._cached_rows
+            and width == self._cached_width
+            and self.collapsed == self._cached_collapsed
+        ):
+            return self._cached_rows
+        console = _measure_console(width)
+        rows: list[list[Any]] = []
+        for renderable in self.lines():
+            try:
+                rows.extend(console.render_lines(renderable, pad=False))
+            except Exception:
+                # 量不出来也要画出一行，否则整块内容整体错位
+                rows.append([Segment(str(renderable))])
+        self._cached_width = width
+        self._cached_collapsed = self.collapsed
+        self._cached_rows = rows
+        return rows
 
     def lines(self) -> list[Any]:
         """本条内容渲染成的一组 Rich 对象（每项自己负责折行）。
@@ -210,28 +256,57 @@ class FrozenChunk(Static):
     def any_collapsed(self) -> bool:
         return any(e.collapsed for e in self._entries if e.collapsible)
 
+    @property
+    def entry_count(self) -> int:
+        return len(self._entries)
+
+    @property
+    def line_count(self) -> int:
+        """本块当前占几个终端行（行表长度；未量过就是 0）。
+
+        并块预算用它而不是条目数：条目高度差着两个数量级（一行 note vs
+        四十行 diff），按条目封顶会得到"块数一样、块重差十倍"的假封顶。
+        """
+        return len(self._rowmap)
+
+    def absorb(self, entries: Iterable[FrozenEntry]) -> bool:
+        """把紧邻的另一段历史并进来（保持原有条目顺序）。返回是否并了东西。
+
+        为什么需要：冻结块本身也是**控件**，一块历史就占一个名额。只冻不并
+        的话块数随会话线性增长（实测 240 回合留 42 块），封顶等于在追一个
+        会慢慢变大的底座——滚一步的成本又回到"随长度涨"。并块让块数 O(1)。
+        """
+        extra = list(entries)
+        if not extra:
+            return False
+        self._entries.extend(extra)
+        self._rebuild()
+        return True
+
+    def drain_entries(self) -> list[FrozenEntry]:
+        """交出全部条目并**立刻清空自己**（并块时用）。
+
+        ``remove()`` 是消息化的：被并掉的那一块要到下一个消息处理才真正离开
+        控件树。如果它手里还攥着条目，这一帧里同一段历史会画两遍（闪一下）。
+        先失忆再摘，就没有这个中间态。
+        """
+        entries = self._entries
+        self._entries = []
+        self._rebuild()
+        return entries
+
     def plain_text(self) -> str:
         """冻结内容的纯文本（测试断言"历史没丢"用）。
 
         ``Console.render_lines`` 给的是 **Segment 列表**（不是 ``Text``），所以
         这里按段拼字符串——直接取 ``line.text`` 会 AttributeError，被兜底成
-        ``str(renderable)``，看起来"文本丢了"，其实只是量错了。
+        ``str(renderable)``，看起来"文本丢了"，其实只是量错了。行来自
+        :meth:`FrozenEntry.rows` 的缓存，与画面同源（折行位置也一样）。
         """
-        console = _measure_console(self._width())
         rows: list[str] = []
         for entry in self._entries:
-            for renderable in entry.lines():
-                if isinstance(renderable, Text):
-                    rows.append(renderable.plain)
-                    continue
-                try:
-                    rendered = console.render_lines(renderable, pad=False)
-                except Exception:
-                    rows.append(str(renderable))
-                    continue
-                rows.extend(
-                    "".join(segment.text for segment in line) for line in rendered
-                )
+            for row in entry.rows(self._width()):
+                rows.append("".join(segment.text for segment in row))
         return "\n".join(rows)
 
     # ── 生命周期 ────────────────────────────────────────────────
@@ -301,25 +376,48 @@ class FrozenChunk(Static):
             return 80
 
     def _rebuild(self) -> None:
+        """拼出画面行与行表——**一次渲染，两处共用**。
+
+        以前这里是两遍：先 ``_line_count()`` 把每条 renderable 渲染一遍数行数
+        （只为填 ``rowmap``），再由 ``Static`` 在每帧把整组 renderable 渲染
+        一遍画出来。冻结块一多、一条历史一长，那第二遍就是滚动的常态开销
+        （见 :class:`_RenderedRows` 的实测）。现在渲染只在
+        :meth:`FrozenEntry.rows` 里发生一次，且按宽度缓存：``_rebuild()``
+        本身退化成 O(entries) 的拼接，绘制退化成 O(rows) 的搬运。
+        """
         width = self._width()
         self._measured_width = self.size.width
-        console = _measure_console(width)
-        renderables: list[Any] = []
+        segments: list[Any] = []
         rowmap: list[int] = []
+        started = False
+
+        def emit(row: list[Any]) -> None:
+            nonlocal started
+            if started:
+                segments.append(Segment("\n"))
+            started = True
+            segments.extend(row)
+
         for index, entry in enumerate(self._entries):
             # 条目**前**的间距（活块的 ``margin-top``：只有用户横幅有）
             for _ in range(max(0, entry.margin_top)):
-                renderables.append(Text(""))
+                emit([])
                 rowmap.append(-1)
-            for renderable in entry.lines():
-                renderables.append(renderable)
-                rowmap.extend([index] * _line_count(renderable, console))
+            for row in entry.rows(width):
+                emit(row)
+                rowmap.append(index)
             # 条目之间恒隔 1 空行：活块靠 CSS ``margin: 0 0 1 0``，静态行只能
             # 自己补——不补的话滚过窗口边界会"少一行"，整段内容往上跳。
-            renderables.append(Text(""))
+            emit([])
             rowmap.append(-1)
+        if started:
+            # 收尾补一个换行：Rich 的行数 = 换行数 +（末尾不是换行时 1）。
+            # 最后一行若是空行（每个条目都跟在一条空行后面，所以**总是**），
+            # 流就以换行结尾，那一行会被吞掉——行表比画面多一行，从下一块
+            # 起整段内容上跳一格。
+            segments.append(Segment("\n"))
         self._rowmap = rowmap
-        self.update(Group(*renderables) if renderables else Text(""))
+        self.update(_RenderedRows(segments) if segments else Text(""))
 
 
 def entries_from(children: Sequence[Any]) -> list[FrozenEntry]:

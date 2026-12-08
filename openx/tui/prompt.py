@@ -108,11 +108,27 @@ class PromptEditor(TextArea):
     ]
 
     class Submitted(Message):
-        """``Enter`` 提交：``value`` 是提交文本（可能含 ``\\n``）。"""
+        """``Enter`` 提交：``value`` 是提交文本（可能含 ``\\n``）。
 
-        def __init__(self, value: str) -> None:
+        ``editor``（也经 ``control`` 暴露）是**发出这条消息的输入框本体**：
+        模态屏里的 ``PromptEditor``（``TextScreen``，``/config``、``ask_user``
+        的 "Other"、``/skill add`` 等都走它）用的是**同一个控件**，post 出来
+        的也是**同一条消息**，而且照样顺着控件树冒泡到 App。接收方因此必须
+        按来源区分——把弹窗里敲的答案当成主输入行的用户回合，等于弹窗刚关
+        就凭空替用户问模型一次（见 ``OpenXTui.on_prompt_editor_submitted``）。
+        """
+
+        def __init__(
+            self, value: str, editor: Optional["PromptEditor"] = None
+        ) -> None:
             self.value = value
+            self.editor = editor
             super().__init__()
+
+        @property
+        def control(self) -> Optional["PromptEditor"]:
+            """Textual 的"消息所属控件"接口：这里就是那个输入框。"""
+            return self.editor
 
     def __init__(
         self,
@@ -242,7 +258,7 @@ class PromptEditor(TextArea):
             applied = menu.apply()
             if applied is not None:
                 self.value = applied
-        self.post_message(self.Submitted(self.value))
+        self.post_message(self.Submitted(self.value, self))
 
     # ── 键路 ────────────────────────────────────────────────────
 

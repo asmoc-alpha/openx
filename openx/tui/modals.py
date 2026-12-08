@@ -319,6 +319,15 @@ class TextScreen(ModalScreen[Optional[str]]):
     def on_prompt_editor_submitted(
         self, event: PromptEditor.Submitted
     ) -> None:
+        """Enter 确认：本屏的答案只属于本屏。
+
+        ``event.stop()`` 不是可选的：同一条 ``PromptEditor.Submitted`` 会
+        **冒泡到 App**（弹窗 ⇒ 屏幕 ⇒ App），而 App 上那个同名处理器把它当
+        成主输入行的用户回合（塞进 ``_input_q``）。不在这里截断的话，
+        ``/config`` 里敲的模型 id、``ask_user`` 的 "Other" 答案都会在弹窗
+        关闭后再被当成一次提问发给模型。
+        """
+        event.stop()
         value = (event.value or "").strip()
         self.dismiss(value or None)
 

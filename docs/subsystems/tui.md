@@ -425,6 +425,41 @@ history — a one-shot modal that recalls the transcript's commands is confusing
 and keeps the conservative contract: empty input means unanswered, `Esc` means
 `None`.
 
+**Modal input is not a user turn.** Mounting the same widget has one sharp edge:
+the modal's `PromptEditor.Submitted` is byte-for-byte the message the main input
+line posts, and Textual bubbles it from the widget through the screen to the
+`App` — whose `on_prompt_editor_submitted` pushes it into `_input_q`. Left
+unguarded, every `/config` answer (a model id, an API base) — and `ask_user`'s
+"Other" text — comes back as the *next question* once the dialog closes: the
+value is configured correctly and the model is then asked it once more. Two
+guards, both needed: `TextScreen` calls `event.stop()` (the answer belongs to
+that screen, it must not bubble), and the App-side handler compares
+`event.editor` — the message's `control` — against the main `#prompt` widget, so
+**any** future modal that reuses the editor stays harmless. Pinned in
+`tests/tui/test_dialogs.py::TestModalSubmitIsNotAUserTurn`.
+
+**Input methods (IME) are a terminal-protocol problem, not a widget problem.**
+The widget side was never the issue: `TextArea` inserts whatever
+`event.character` carries, and `XTermParser` treats `你好` exactly like `ab` —
+typing, backspace, caret movement by **character**, soft wrap by **cell** (a wide
+character is two columns), bracketed paste and kitty `CSI-u` commits carrying a
+text parameter are each pinned in `tests/tui/test_input.py`. What broke IMEs is
+what **we ask the terminal for**: Textual pushes `\x1b[>25u` —
+`DISAMBIGUATE | REPORT_ALL_KEYS | REPORT_ASSOCIATED_TEXT` — and flag 8 forces
+every printable key through `CSI-u`. A terminal that implements flag 8 without
+flag 16 (associated text) has nowhere to put the composed text, so the commit
+arrives as raw key codes and nothing appears on screen. `tui/driver.py` rewrites
+that push down to flag 1 (disambiguation) on the way out: modified keys stay
+distinguishable — which is the only thing `Shift+Enter` needs — while plain text
+returns to raw UTF-8, the channel IMEs actually use. The knob is
+`OPENX_TUI_KEYS`: `disambiguate` (default), `all` (upstream behaviour), `off`
+(push nothing; `Shift+Enter` then falls back to `Ctrl+J` / `Alt+Enter`).
+Candidate-window placement is a separate mechanism and already in place:
+`TextArea` publishes `app.cursor_position`, which Textual mirrors onto the real
+terminal cursor. Windows' win32 driver sends no such sequence, and its own IME
+defect lives upstream (a `VK=0` filter in `EventMonitor.run`), so `driver_class()`
+returns `None` there and the framework keeps its driver.
+
 ## Decks
 
 The four status panels the inline implementation renders inside its `Live` region
@@ -724,6 +759,12 @@ a click (`Tab` still walks the focus chain; a focused title still toggles on
   `~/.openx/history` file the inline REPL uses) are in. Still missing: the inline
   editor's `Ctrl+R` reverse search, and terminal mouse selection. `/skill add`'s
   multi-line instructions now fit in one modal.
+- **IME support stops at the protocol boundary.** OpenX can only ask the terminal
+  for a key-reporting mode that leaves room for composed text (see [Input methods
+  (IME)](#the-input-line)); a terminal that never delivers composition to *any*
+  raw-mode application (IDE-embedded terminals are the usual case) cannot be
+  fixed from here — `OPENX_TUI_KEYS=off` is the last knob, and `openx --inline`
+  is the working path.
 - **The TUI needs a real terminal.** On a pipe or in CI the CLI prints a
   warning and falls back to the inline REPL; `python -m openx.tui` exits 2
   instead. If `textual` itself is missing, the default path likewise falls

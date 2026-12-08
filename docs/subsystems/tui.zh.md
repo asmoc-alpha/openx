@@ -355,6 +355,32 @@ Textual 的 `Input`。理由只有一条，但很硬：`Input` 的文档模型�
 一行一个弹窗。它不接历史——一次性弹窗里翻转录的命令只会让人莫名其妙——并保留
 保守契约：空输入视为未作答，`Esc` 返回 `None`。
 
+**弹窗里的输入不是用户回合。** 挂同一个控件有一处尖角：弹窗发出的
+`PromptEditor.Submitted` 与主输入行 post 的那条**一模一样**，而 Textual 会把它
+从控件经屏幕**冒泡到 App**——App 的 `on_prompt_editor_submitted` 顺手就塞进了
+`_input_q`。不设防的话，`/config` 里敲的每个答案（模型 id、API base）、
+`ask_user` 的 "Other" 文本，都会在弹窗关闭后变成**下一条提问**：配置是对的，
+但模型又被问了一遍。两道闸都要：`TextScreen` 先 `event.stop()`（答案属于那块
+屏，不允许冒泡），App 侧处理器再拿 `event.editor`（即消息的 `control`）与主
+`#prompt` 控件比对——将来任何复用该控件的弹窗都自动免疫。回归钉在
+`tests/tui/test_dialogs.py::TestModalSubmitIsNotAUserTurn`。
+
+**输入法（中文/日文/韩文）是终端协议的事，不是控件的事。** 控件侧本来就通：
+`TextArea` 插入的是 `event.character`，`XTermParser` 对 `你好` 与对 `ab` 的
+处理完全一样——键入、退格、按**字符**移动光标、按**格**（宽字符两列）软折行、
+括号粘贴、kitty `CSI-u` 带文本参数的上屏，逐条钉在 `tests/tui/test_input.py`。
+真正坏的是**我们向终端要了什么**：Textual 推 `\x1b[>25u`，即
+`DISAMBIGUATE | REPORT_ALL_KEYS | REPORT_ASSOCIATED_TEXT`，其中 flag 8 把每个
+可打印键都改走 `CSI-u`。只实现了 flag 8、没实现 flag 16（关联文本）的终端于是
+没有承载上屏文本的位置，提交上来只剩原始键码——屏上什么也不出现。`tui/driver.py`
+在写屏路径上把它裁到 flag 1（消歧义）：带修饰键的键仍然可区分（`Shift+Enter`
+要的只有这一条），裸文本回到 UTF-8，也就是输入法用的那条通道。开关是
+`OPENX_TUI_KEYS`：`disambiguate`（默认）/ `all`（上游原样）/ `off`（不推任何
+flag，`Shift+Enter` 随之退到 `Ctrl+J` / `Alt+Enter`）。候选窗位置是另一套机制且
+已经就位：`TextArea` 会写 `app.cursor_position`，Textual 据此移动真实的终端光标。
+Windows 的 win32 驱动不发这套序列，它自己的输入法缺陷在上游（`EventMonitor.run`
+里的 `VK=0` 过滤器），所以 `driver_class()` 在那边返回 `None`，交回框架自选。
+
 ## 状态层（deck）
 
 行内把四块状态面板塞进 `Live` 区域一帧一构——**计划**（agent 的 todos）、
@@ -594,6 +620,10 @@ renderable、选项表）——加第四种弹窗不该需要写第三个屏。
   软折行与 `↑`/`↓` 历史（与行内 REPL 共用 `~/.openx/history`）都已就位；
   仍缺行内编辑器的 `Ctrl+R` 反搜与终端鼠标选区。`/skill add` 的多行
   instructions 现在一个弹窗就能写完。
+- **输入法支持止步于协议边界。** OpenX 能做的是向终端要一个"给上屏文本留位置"
+  的键报模式（见[输入行](#输入行)）；对**任何** raw 模式应用都不投递输入法编码
+  的终端（IDE 内嵌终端是典型），从这里改不动——`OPENX_TUI_KEYS=off` 是最后
+  一个旋钮，`openx --inline` 是可用的那条路。
 - **TUI 需要真终端。** 管道/CI 下 CLI 打印警告并回退到行内 REPL；
   `python -m openx.tui` 则直接以 2 退出。`textual` 本身缺失时，默认路径
   同样警告后回退；显式传 `--tui` 才以 2 退出并给安装指引。

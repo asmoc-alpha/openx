@@ -17,6 +17,8 @@
    也不让绑定在无菜单时挡路。
 4. **接线**：提交即清空 + 记历史、空行不记、相邻重复不记；``TextScreen``
    用的是同一个控件，多行 instructions 因此在一个弹窗里写完。
+5. **宽字符**：中文（输入法上屏的字）键入 / 退格 / 光标移动 / 按格折行 /
+   多行粘贴——文档模型与折行模型逐条钉住，回退即"中文敲不进去"。
 """
 
 from __future__ import annotations
@@ -312,6 +314,78 @@ class TestPromptEditorEditing:
             app.set_placeholder("Queue a message…")
             await pilot.pause()
             assert _editor(app).placeholder == "Queue a message…"
+
+
+class TestWideCharacters:
+    """CJK（输入法上屏的字）逐条钉住。
+
+    这些用例的存在理由是**症状**而不是实现：一旦回退，用户看到的是"中文
+    敲不进去"（见 ``tests/tui/test_terminal_keys.py`` 的终端协议那一层），
+    而这类坏法手测很难覆盖到退格、光标、折行的每一个分叉。
+    """
+
+    async def test_typing_cjk_lands_verbatim(self):
+        app = OpenXTui()
+        async with app.run_test(size=(80, 24)) as pilot:
+            editor = _editor(app)
+            await _type(pilot, "你好世界")
+            assert editor.value == "你好世界"
+            # 光标按**字符**计数（宽字符在文档模型里仍是一个位置）
+            assert editor.cursor_location == (0, 4)
+
+    async def test_backspace_removes_one_whole_character(self):
+        """退格删的是一个字，不是半个字节，也不是两格。"""
+        app = OpenXTui()
+        async with app.run_test(size=(80, 24)) as pilot:
+            editor = _editor(app)
+            await _type(pilot, "你好")
+            await pilot.press("backspace")
+            await pilot.pause()
+            assert editor.value == "你"
+            assert editor.cursor_location == (0, 1)
+
+    async def test_caret_moves_by_character_not_cell(self):
+        app = OpenXTui()
+        async with app.run_test(size=(80, 24)) as pilot:
+            editor = _editor(app)
+            await _type(pilot, "你好世界")
+            await pilot.press("left", "left")
+            await pilot.pause()
+            assert editor.cursor_location == (0, 2)
+            await pilot.press("X")
+            await pilot.pause()
+            assert editor.value == "你好X世界"
+
+    async def test_soft_wrap_counts_two_cells_per_cjk(self):
+        """折行按**格**：100 个汉字 = 200 格，与 200 个 ASCII 同样行数。
+
+        只按字符数折行会让中文长行少折一半——框高不够，末字被裁。
+        """
+        app = OpenXTui()
+        async with app.run_test(size=(80, 24)) as pilot:
+            editor = _editor(app)
+            editor.load_text("中" * 100)
+            await pilot.pause()
+            cjk_rows = editor.wrapped_document.height
+            editor.load_text("a" * 200)
+            await pilot.pause()
+            assert cjk_rows == editor.wrapped_document.height
+            assert cjk_rows > 1
+
+    async def test_multiline_cjk_paste_submits_intact(self):
+        app = OpenXTui()
+        async with app.run_test(size=(80, 24)) as pilot:
+            from textual import events
+
+            editor = _editor(app)
+            editor.focus()
+            await pilot.pause()
+            app.post_message(events.Paste("第一行\n第二行"))
+            await pilot.pause()
+            assert editor.value == "第一行\n第二行"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert await app.ask() == "第一行\n第二行"
 
 
 class TestPromptEditorHistory:
