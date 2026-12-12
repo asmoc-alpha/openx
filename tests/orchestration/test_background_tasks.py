@@ -223,7 +223,8 @@ class TestSafety:
 
         class DenyConsole:
             async def ask_permission(self, tool_name, reason, details="",
-                               args_summary="", can_remember=True, diff=None):
+                               args_summary="", can_remember=True, diff=None,
+                               package=None):
                 return (False, False)
 
         shell = ShellTool(
@@ -254,7 +255,8 @@ class TestSafety:
                 self.asked: list[str] = []
 
             async def ask_permission(self, tool_name, reason, details="",
-                               args_summary="", can_remember=True, diff=None):
+                               args_summary="", can_remember=True, diff=None,
+                               package=None):
                 self.asked.append(tool_name)
                 return (True, False)
 

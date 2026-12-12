@@ -281,7 +281,8 @@ Verdict:  DENY  ⊳  ASK  ⊳  ALLOW_ONCE  ⊳  ALLOW_SESSION  ⊳  ALLOW
   自声明的 ASK；返回 DENY 恒有效。贡献被过滤的不是"意见"，是"降宽意见"。
 - **跨时间**：已存的宽裁决（ALLOW_SESSION）不能覆盖强制的严检查
   （is_high_risk → 至少 ASK）。落点是**固定序**：强制检查在存储裁决
-  之前（§2.2 第 4/6 站），存储永不放宽危险。
+  之前（§2.2 第 4/6 站），存储永不放宽危险。**本 run 的权限包批准集同受
+  此限**——③ 在高危站，⑥ 在它之后，包批准（哪怕是刚按下的）也放不过它。
 - **跨层级**：团队权限继承是半格上的单调映射，子会话裁决 ≥ 父会话
   同名裁决的严格度（§2.5）。
 
@@ -294,13 +295,41 @@ tool_call
   ③ 高危强制      is_high_risk -> 抬到至少 ASK（不可被后续任何站降宽）
   ④ 策略贡献      hooks 逐个跑，只紧不松过滤后折叠
   ⑤ force_prompt  manual 模式下 ASK 级 / 高危 -> 抬到 ASK
-  ⑥ 存储裁决      已存规则 -> 可至 ALLOW_SESSION；③⑤已抬严者不受影响
-  ⑦ 用户裁决      弹窗 / 远程批准（fail-closed）
+  ⑥ 放宽裁决      两条通道 -> 至 ALLOW_SESSION：
+                  (a) 已存 allow 规则（跳过条件 = ③高危 或 ⑤manual 强制）
+                  (b) 本 run 的权限包批准集（跳过条件**只有** ③高危）
+  ⑦ 用户裁决      弹窗 / 远程批准（fail-closed）；应答可带 remember / package
   -> Verdict + permission_decision 事件上账本
 ```
 
 每一站的输入、输出、依据全部进 `permission_decision` 事件的 payload
-（§3.2 控制族）--裁决可审计不是口号，是管线的数据形状。
+（§3.2 控制族）--裁决可审计不是口号，是管线的数据形状。权限包另带三件取证
+字段：`family`（相似族键）、`package`（规模/族标签的最小事实，不含正文）、
+`relaxed_by`（`"stored"` / `"run_package"` / 空）。
+
+**⑥ 站为什么有两条通道，且跳过条件不同。** (a) 是用户**过去**某次决定落盘
+的规则，跨会话有效，所以 manual 模式的逐项强制（⑤）必须挡住它——否则"我只要
+这一次"会被一条旧规则悄悄改成永久放行。(b) 是用户**刚刚**在同一个弹窗里、
+对着刚列出的成员清单按下的授权，寿命止于本次执行（一条用户消息 → 最终回复，
+见 `permissions.RunGrants` / `ToolExecutor.begin_run`），因此 ⑤ 挡不住它：
+manual 的语义是"不接受缓存规则"，不是"不接受你当场批准的这一批"。两条通道
+都不得越过 ③ 高危——`is_high_risk` 在任何模式下永远逐条弹窗，这与 §2.1
+"跨时间：已存的宽裁决不能覆盖强制的严检查"是同一条不变量，只是多了一个
+同样受限的宽度来源。
+
+**⑦ 站应答形态向后兼容**：既有 prompter 与调用方约定 `(approved, remember)`
+二元组，权限包才多出第三位 `package`（`permissions.PermissionAnswer` 负责
+归一任意形态、`as_tuple()` 回落成二元组）。`relaxed_by == "run_package"` 时
+⑦ 站回调 `grant(call, answer)`，由 executor 落进批准集并记一条独立的
+`permission_package_granted` 决策——"谁批了哪几族里的哪一批"与随后每条的
+`permission_decision` 分开记账，两者都能独立核对。
+
+**高危调用的包选项在 ⑦ 站被收回**（`call.package = None`，trace 的
+`high_risk` 站 detail 记为 `package option withheld`）：一句"同意相似命令"
+会把整族放宽到整个 run，若允许从一条危险命令的弹窗上按下去，就等于在"危险
+永远逐条问"这条不变量上开一道侧门。执行器侧同理——高危成员不进包成员清单
+（它会自己再问一次），批出的包因此从不覆盖危险调用。纵深防御：万一客户端
+仍回了一个 `package` 位，⑦ 站也只落 `ALLOW_ONCE`，绝不立族规。
 
 **hooks → Verdict 映射（K3 落地依据，行为 ≡ 现状）**：
 

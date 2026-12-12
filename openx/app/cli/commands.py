@@ -1910,6 +1910,17 @@ async def _cmd_permissions(agent, console, args):
             console.print_error(f"Rule not found: {args[1]}")
         return True
     console.raw.print(agent.tool_executor.rules.format_rules())
+    # 本次执行（一条消息 → 最终回复）里按下的"同意相似命令"。与上面的落盘
+    # 规则是两条独立通道：这些只活在当前 run 里，下一条消息即忘记。
+    grants = getattr(agent.tool_executor, "packages", None)
+    summary = grants.format_grants() if grants is not None else ""
+    if summary:
+        console.raw.print()
+        console.raw.print(summary)
+        console.raw.print(
+            "[dim]Run-scoped: these grants expire with the current message "
+            "(they are never written to settings.json).[/dim]"
+        )
     console.raw.print(
         "\n[dim]Manage: /permissions rm <pattern>  |  /permissions clear[/dim]"
     )

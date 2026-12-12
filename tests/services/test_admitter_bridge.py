@@ -23,7 +23,7 @@ class _FakeConsole:
 
     async def ask_permission(
         self, tool_name, reason, details="", args_summary="",
-        can_remember=True, diff=None,
+        can_remember=True, diff=None, package=None,
     ):
         self.calls.append(
             {"tool_name": tool_name, "reason": reason, "can_remember": can_remember}

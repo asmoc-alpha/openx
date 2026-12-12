@@ -74,7 +74,7 @@ class FakeConsole:
         self.asked: list[str] = []
 
     async def ask_permission(self, tool_name, reason, details="", args_summary="",
-                       can_remember=True, diff=None):
+                       can_remember=True, diff=None, package=None):
         self.asked.append(tool_name)
         return (self.approve, False)
 
@@ -202,7 +202,7 @@ class TestSerialPromptPhase:
 
         class RecordingConsole:
             async def ask_permission(self, tool_name, reason, details="", args_summary="",
-                               can_remember=True, diff=None):
+                               can_remember=True, diff=None, package=None):
                 events.append(f"prompt:{tool_name}")
                 return (True, False)
 

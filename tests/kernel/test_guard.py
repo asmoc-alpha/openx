@@ -39,14 +39,24 @@ def make_guard(
     hooks=None,
     prompt_answer=(True, False),
     ratchet=None,
+    granted=None,
+    grant=None,
 ):
-    """Guard + 事件收集器 + 弹窗记录器。prompter 缺省直接批准。"""
+    """Guard + 事件收集器 + 弹窗记录器。prompter 缺省直接批准。
+
+    ``granted`` / ``grant`` 是权限包（run 批准集）的两个注入点，缺省 None
+    ——不接线时内核行为与没有权限包时逐字一致。
+    """
     events: list[dict] = []
     prompts: list[dict] = []
     rules_obj = rules if rules is not None else PermissionRules()
 
     async def prompter(call, perm):
-        prompts.append({"tool": call.tool_name, "summary": call.args_summary})
+        entry = {"tool": call.tool_name, "summary": call.args_summary}
+        # 权限包视图：**不出现这个键** = 弹窗里没有"同意相似命令"选项
+        if call.package is not None:
+            entry["package"] = call.package
+        prompts.append(entry)
         return prompt_answer
 
     guard = Guard(
@@ -57,12 +67,14 @@ def make_guard(
         mode=lambda: mode,
         auto_approve=lambda: auto_approve,
         ratchet=ratchet,
+        granted=granted,
+        grant=grant,
     )
     return guard, events, prompts, rules_obj
 
 
-def call(tool, name="fake", args=None, summary=""):
-    return GateCall(name, tool, args or {}, summary)
+def call(tool, name="fake", args=None, summary="", family="", package=None):
+    return GateCall(name, tool, args or {}, summary, family, package)
 
 
 # ── 半格 ────────────────────────────────────────────────────────
@@ -238,6 +250,113 @@ class TestUserVerdict:
         )
         assert adj.approved and adj.verdict is Verdict.ALLOW_ONCE
         assert rules.check("fake", "x.py") is None
+
+
+# ── 权限包：⑥ 站 run 批准集 / ⑦ 站包批准 ─────────────────────────
+
+
+@pytest.mark.asyncio
+class TestRunPackage:
+    """本 run 的包批准集：⑥ 站唯一第二个放宽通道，但只对非高危生效。"""
+
+    async def test_run_grant_relaxes_without_prompt(self):
+        g, _, prompts, _ = make_guard(granted=lambda fam: fam == "fake")
+        adj = await g.gate(call(FakeTool(PermissionLevel.ASK), family="fake"))
+        assert adj.approved and adj.verdict is Verdict.ALLOW_SESSION
+        assert adj.relaxed_by == "run_package"
+        assert not prompts
+
+    async def test_other_family_still_prompts(self):
+        g, _, prompts, _ = make_guard(granted=lambda fam: fam == "shell:git")
+        adj = await g.gate(call(FakeTool(PermissionLevel.ASK), family="fake"))
+        assert adj.approved and len(prompts) == 1
+        assert adj.relaxed_by == ""
+
+    async def test_high_risk_never_relaxed_by_run_package(self):
+        """③排在⑥之前：包批准（哪怕是刚按下的）也不放宽高危。"""
+        g, _, prompts, _ = make_guard(granted=lambda fam: True)
+        adj = await g.gate(call(FakeTool(PermissionLevel.ASK, risk=True), family="fake"))
+        assert adj.approved and len(prompts) == 1
+        assert adj.verdict is not Verdict.ALLOW_SESSION
+
+    async def test_manual_grant_relaxes_but_stored_rule_does_not(self):
+        """manual 的逐项强制挡得住缓存规则，挡不住当场按下的包批准。"""
+        rules = PermissionRules(allow=["fake(x.py)"])
+        g, _, prompts, _ = make_guard(rules=rules, mode="manual", granted=lambda f: True)
+        adj = await g.gate(
+            call(FakeTool(PermissionLevel.ASK), args={"file_path": "x.py"},
+                 summary="x.py", family="fake")
+        )
+        assert adj.approved and not prompts and adj.relaxed_by == "run_package"
+        g2, _, prompts2, _ = make_guard(rules=rules, mode="manual")
+        await g2.gate(
+            call(FakeTool(PermissionLevel.ASK), args={"file_path": "x.py"}, summary="x.py")
+        )
+        assert len(prompts2) == 1  # 无包批准时存储规则照旧被 ⑤ 挡住
+
+    async def test_package_answer_records_grant(self):
+        """⑦ 站收到三元组 → 落进批准集（回调一次），本批其余成员随后免问。"""
+        granted: set[str] = set()
+        recorded: list[dict] = []
+
+        def grant(call_obj, _answer):
+            recorded.append({"family": call_obj.family,
+                             "size": call_obj.package.get("size")})
+            granted.add(call_obj.family)
+
+        pkg = {"family": "fake", "label": "fake", "size": 3, "members": []}
+        g, events, prompts, _ = make_guard(
+            granted=lambda fam: fam in granted,
+            grant=grant,
+            prompt_answer=(True, False, True),
+        )
+        adj = await g.gate(call(FakeTool(PermissionLevel.ASK), family="fake",
+                                package=pkg))
+        assert adj.approved and adj.verdict is Verdict.ALLOW_SESSION
+        assert adj.relaxed_by == "run_package"
+        assert recorded == [{"family": "fake", "size": 3}]
+        assert len(prompts) == 1
+        # 同族后续调用凭批准集直接放行，不再弹窗
+        adj2 = await g.gate(call(FakeTool(PermissionLevel.ASK), family="fake",
+                                 package=pkg))
+        assert adj2.approved and not prompts[1:]
+        # 账本带取证三件套
+        last = events[-1]
+        assert last["family"] == "fake" and last["relaxed_by"] == "run_package"
+        assert last["package"] == {"family": "fake", "label": "fake", "size": 3}
+
+    async def test_high_risk_prompt_withholds_the_package_option(self):
+        """高危弹窗里不出现"同意相似命令"：选项挡在弹窗之前，不靠后置拦截。"""
+        g, events, prompts, _ = make_guard(prompt_answer=(True, False, True))
+        pkg = {"family": "shell:rm", "label": "rm", "size": 2, "members": []}
+        adj = await g.gate(
+            call(FakeTool(PermissionLevel.ASK, risk=True), name="rm",
+                 family="shell:rm", package=pkg)
+        )
+        # 弹窗看到的 call 没有包视图；工具名/参数照旧
+        assert prompts and "package" not in prompts[0]
+        assert prompts[0]["tool"] == "rm"
+        # ③ 站 detail 记下"选项已收回"（取证：为什么这次没有包按钮）
+        high_risk_station = [s for s in events[-1]["stations"] if s["station"] == "high_risk"]
+        assert high_risk_station[0]["detail"].endswith("package option withheld")
+        # 即便客户端仍回了 package 位，也只当"这一次"，不立族规
+        assert adj.approved and adj.verdict is not Verdict.ALLOW_SESSION
+        assert adj.relaxed_by == ""
+
+    async def test_two_tuple_answer_still_backward_compatible(self):
+        """既有 prompter 回二元组 → 不触发包批准，行为与权限包之前一致。"""
+        recorded: list = []
+        g, _, _, _ = make_guard(
+            prompt_answer=(True, True),
+            grant=lambda c, a: recorded.append(c),
+            granted=lambda fam: False,
+        )
+        adj = await g.gate(
+            call(FakeTool(PermissionLevel.ASK), args={"file_path": "x.py"},
+                 summary="x.py", family="fake")
+        )
+        assert adj.approved and adj.verdict is Verdict.ALLOW_SESSION
+        assert adj.relaxed_by == "stored" and not recorded
 
 
 # ── ④ hooks 映射（§2.2 映射表）────────────────────────────────────

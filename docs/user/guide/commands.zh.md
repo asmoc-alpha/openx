@@ -26,7 +26,7 @@ REPL 中注册的全部命令（见 `openx/cli/commands.py`）：
 | `/memory` | 显示全部已存记忆 |
 | `/remember <fact>` | 把一条事实存入持久记忆 |
 | `/forget <name>` | 按名称删除一条记忆 |
-| `/permissions`（别名 `/perms`） | 查看与管理已存储的权限规则 |
+| `/permissions`（别名 `/perms`） | 查看与管理已存储的权限规则，以及**当前这条消息**里批准的权限包（有标注——它们随执行结束失效，绝不写进 `settings.json`） |
 | `/hooks` | 显示已配置的 hooks |
 | `/ledger` | 显示全局账本（跨会话决策）并校验其哈希链 |
 | `/scaffolds [retire\|restore] [name]` | 列出脚手架；退场或回挂其一（记为跨会话决策） |

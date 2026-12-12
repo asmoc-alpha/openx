@@ -48,6 +48,7 @@ from typing import Any, Optional
 from rich.console import Console as RichConsole
 
 from ...kernel import protocol
+from ...permissions import PermissionAnswer
 
 _log = logging.getLogger("openx.serve")
 
@@ -136,12 +137,17 @@ class WebPermissionBridge:
         args_summary: str = "",
         can_remember: bool = True,
         diff: Optional[tuple] = None,
-    ) -> tuple[bool, bool]:
+        package: Optional[dict] = None,
+    ) -> tuple:
         """广播一次权限请求并等待任一客户端的裁决。
 
         fail-closed：无客户端 → 立即 ``(False, False)``；超时 → ``(False,
         False)``；回合被打断（CancelledError）→ 向上传播，``finally`` 清理
-        待决条目。返回 ``(approved, remember)``。
+        待决条目。返回 ``(approved, remember)``——客户端选了"同意相似命令"
+        （``package`` 非空时才下发该项）则是三元组 ``(True, False, True)``。
+
+        ``package`` 随请求下发（族标签/规模/成员/按钮文案），Web 端据此多渲染
+        一个按钮；老客户端不认识这个键，行为不变。
 
         裁决结果同时经 ``interaction`` 事件下发（任务流留痕）——"拒绝"与
         "超时拒绝"与"断流拒绝"在端上是三件不同的事，必须分得开。
@@ -156,6 +162,7 @@ class WebPermissionBridge:
             reason,
             args_summary or details,
             can_remember=can_remember,
+            package=package,
         ))
         self._interaction_open(
             "permission", request_id, tool=tool_name,
@@ -165,9 +172,11 @@ class WebPermissionBridge:
         self._pending[request_id] = fut
         outcome = "denied"
         try:
-            allowed, remember = await asyncio.wait_for(fut, self._timeout)
+            allowed, remember, packaged = await asyncio.wait_for(fut, self._timeout)
             outcome = "approved" if allowed else "denied"
-            return (bool(allowed), bool(remember))
+            return PermissionAnswer(
+                bool(allowed), bool(remember), bool(packaged)
+            ).as_tuple()
         except asyncio.TimeoutError:
             _log.info("permission %s timed out after %.0fs; denied",
                       request_id, self._timeout)
@@ -182,7 +191,11 @@ class WebPermissionBridge:
             self._interaction_close("permission", request_id, outcome)
 
     def on_response(
-        self, request_id: str, allowed: bool, remember: bool = False
+        self,
+        request_id: str,
+        allowed: bool,
+        remember: bool = False,
+        package: bool = False,
     ) -> None:
         """收到客户端 permission_response：匹配到待决 future 才落裁决。
 
@@ -191,7 +204,7 @@ class WebPermissionBridge:
         fut = self._pending.get(request_id)
         if fut is None or fut.done():
             return
-        fut.set_result((bool(allowed), bool(remember)))
+        fut.set_result((bool(allowed), bool(remember), bool(package)))
 
     def deny_all(self) -> None:
         """客户端全部断开：所有待决按拒绝/保守默认处理（断流律）。
@@ -204,7 +217,7 @@ class WebPermissionBridge:
         把"最后一个标签页关了"记成"用户拒绝了"，那是栽赃。
         """
         for pending, result in (
-            (self._pending, (False, False)),
+            (self._pending, (False, False, False)),
             (self._pending_ask, []),
             (self._pending_plan, False),
         ):
@@ -348,7 +361,8 @@ class ServeConsole:
         args_summary: str = "",
         can_remember: bool = True,
         diff: Optional[tuple] = None,
-    ) -> tuple[bool, bool]:
+        package: Optional[dict] = None,
+    ) -> tuple:
         """权限询问：委托 bridge；未接线时 fail-closed 拒绝。"""
         if self.bridge is not None:
             return await self.bridge.ask_permission(
@@ -358,6 +372,7 @@ class ServeConsole:
                 args_summary=args_summary,
                 can_remember=can_remember,
                 diff=diff,
+                package=package,
             )
         _log.info("permission denied: serve bridge not wired")
         return (False, False)

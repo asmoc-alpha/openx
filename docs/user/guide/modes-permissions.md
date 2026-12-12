@@ -88,6 +88,55 @@ When you approve a prompt you can choose "don't ask again" — the rule is store
 managed with `/permissions` (`/permissions rm <pattern>`, `/permissions clear`). Use
 `--auto-approve` or `/auto-approve` to skip prompts entirely.
 
+## Approval packages
+
+One model turn often wants a dozen similar things: `git status`, `git diff`,
+`git log` — or edits to five files in the same directory. Asking about each one
+separately trains you to press Enter without reading. So calls that share a
+**family** are bundled: one dialog lists every member, and one click approves the
+bundle.
+
+What counts as a family:
+
+| call | family |
+|---|---|
+| `shell` / `bash` / `run_shell` | the first word of the command (`FOO=1 git …` → `git`) |
+| `write_file` / `edit_file` | the directory of the target file |
+| everything else (MCP and plugin tools included) | the tool name |
+
+The prompt then offers a third choice — *Yes, allow all 3 similar "git" calls
+this run* — with the members listed in the body. It sits **above** *No, don't
+run*, so one extra `↓` lands on a wider grant rather than turning a rejection
+into an approval. Rejecting a bundle rejects its siblings too: they are already
+in front of you in the same list.
+
+**What a package can never do.** It authorises the calls you were just shown, and
+nothing more:
+
+- **Dangerous commands are never bundled.** `rm -rf`, `sudo`, `mkfs`… keep
+  prompting one by one in every mode. The bundle option is not merely disabled
+  afterwards — it is **withheld** on a dangerous call, and a dangerous sibling is
+  never listed among the members a bundle covers (it will prompt on its own).
+- **A PreToolUse hook still vetoes.** Policy is decided before the package is
+  even consulted.
+- **The plan-mode gate and stored `deny` rules still hold.**
+- **It does not survive the message.** The grant lives in memory for the rest of
+  the current run (one user message → final answer) and is dropped when the next
+  message starts. Staying allowed across sessions is what `/permissions` and
+  "don't ask again" are for. These are deliberately two channels: a remembered
+  decision versus a decision made *now* about a list you just read. `/permissions`
+  shows both and labels the run-scoped ones.
+
+Subagents keep their own grant set: a package you approved on the parent's behalf
+was never shown to you for a child's command, so it cannot authorise one. Manual
+mode still refuses to store rules yet **does** offer the package choice — you
+declined caching, not this batch.
+
+Headless runs (`openx "..."`, `--output-format stream-json`) never offer packages:
+the NDJSON reply carries a single `allowed` bit, and an option that cannot be
+pressed is a lie. Under goal mode each automatic continuation is a new run, so a
+long goal re-asks instead of inheriting a blanket approval.
+
 ## What the approval prompt shows
 
 The prompt leads with what is actually about to happen, never with raw JSON
@@ -103,9 +152,9 @@ arguments:
 - Unknown tools (third-party plugin tools, MCP servers with custom schemas) fall
   back to one `key: value` line per argument — still readable, still never JSON.
 
-The same body is rendered by all three surfaces (inline dialog, streaming panel
-below the input box, full-screen TUI modal), so what you approve looks the same
-wherever you approve it.
+The same body is rendered by all four surfaces (inline dialog, streaming panel
+below the input box, full-screen TUI modal, `openx serve`'s browser dialog), so
+what you approve looks the same wherever you approve it.
 
 ## See also
 

@@ -2242,6 +2242,10 @@ class OpenXAgent:
         """
         usage_start = self.session_token_usage()
         t_start = time.time()
+        # 权限包作用域：一条用户消息 → 最终回复 = 一次执行。用户按下的
+        # "同意相似命令"只活在这里面，新的一份用户消息重新征询（见
+        # services/tool_executor.begin_run；落盘规则是另一条通道）。
+        self.tool_executor.begin_run()
         try:
             result = await self._run_inner(user_message, resume=resume)
         finally:
@@ -2279,17 +2283,15 @@ class OpenXAgent:
             # 模型请求调用工具：串行准备（解析/校验/权限询问安全串行），
             # 再 asyncio.gather 并行执行——gather 保持参数顺序，tool 结果
             # 消息按原 tool_call 顺序追加，OpenAI 消息序列依然合法。
+            # 准备走 ``prepare_batch``：整批先按相似族索引，同族多条只在
+            # 这里问一次（权限包），其余成员凭本 run 的批准集放行。
             if response.get("tool_calls"):
                 state.messages.append(response)
                 new_turn.append(response)
 
-                prepared = []
-                for tc in response["tool_calls"]:          # SERIAL: prompts safe
-                    fn = tc["function"]
-                    tool = self.tools.get(fn["name"])
-                    prepared.append(await self.tool_executor.prepare(
-                        fn["name"], tool, fn["arguments"], tc.get("id", ""),
-                    ))
+                prepared = await self.tool_executor.prepare_batch(
+                    response["tool_calls"], self.tools
+                )
 
                 # ① 在途标记（同 stream_run：先于执行，崩在这里不重跑）
                 self._mark_inflight_checkpoint()
@@ -2561,6 +2563,9 @@ class OpenXAgent:
         接不上（"刚才问你的呢"）。
         """
         state, new_turn, turn_llm, modal = self._seed_turn(user_message, resume)
+        # 权限包作用域（同 ``run``）：本回合内同族调用只问一次，回合结束
+        # 即忘记——绝不因为"上一句你批过"就自己加宽下一次执行。
+        self.tool_executor.begin_run()
         self._begin_checkpoint(
             state, new_turn, engine="stream_run", modal=modal,
             resumed=resume is not None,
@@ -2640,8 +2645,10 @@ class OpenXAgent:
                 state.messages.append(response)
                 new_turn.append(response)
 
-                prepared = []
-                for tc in response["tool_calls"]:          # SERIAL: prompts safe
+                # 展示事件先整批发完，再进入准备阶段：prepare_batch 内部
+                # 仍然严格串行弹窗（raw-mode stdin 不可并发），同族多条
+                # 只问一次（权限包）。
+                for tc in response["tool_calls"]:
                     fn = tc["function"]
                     # 结构化事件：展示格式由消费方决定（REPL 渲染暗色
                     # 指示行，headless stream-json 序列化为 tool_use 事件）
@@ -2653,10 +2660,9 @@ class OpenXAgent:
                         # 已**收口**的轮数，本批尚未收口）
                         round=state.tool_rounds + 1,
                     )
-                    tool = self.tools.get(fn["name"])
-                    prepared.append(await self.tool_executor.prepare(
-                        fn["name"], tool, fn["arguments"], tc.get("id", ""),
-                    ))
+                prepared = await self.tool_executor.prepare_batch(
+                    response["tool_calls"], self.tools
+                )
 
                 # ① 在途标记：先于执行。此刻 new_turn 已含本轮带 tool_calls 的
                 # assistant 消息、尚无任何结果--崩在这里时，续跑会给这些调用

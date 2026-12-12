@@ -4,6 +4,70 @@ All notable changes to OpenX. One `## <version> — <title>` section per release
 newest first; parsed at runtime by `openx/changelog.py` into the startup panel
 and `/release-notes`.
 
+## 0.1.44 — Similar calls are approved together, and the approval dies with the message
+
+- **One dialog for a family of similar calls.** A single turn routinely asks for
+  `git status` / `git diff` / `git log`, or edits to five files in one directory.
+  Asking about each separately trains you to press Enter without reading. Calls
+  that share a **family** are now bundled: `shell` (`bash`, `run_shell`) by the
+  first word of the command (skipping `FOO=1` prefixes), `write_file` /
+  `edit_file` by the target directory, everything else — MCP and plugin tools
+  included — by tool name. The judgement lives in exactly one place,
+  `permissions.family_key`; so does the button wording
+  (`package_option_label`), so all four surfaces say the same sentence.
+- **The bundle lists its members, and the button sits above "No".** The prompt
+  becomes *allow once / don't ask again / **Yes, allow all 3 similar "git" calls
+  this run** / reject*. The body keeps the current call's full preview and adds
+  one `+ git diff` style line per sibling (capped, overflow as `· … +N more`;
+  the streaming panel allows three primary rows instead of one). One extra `↓`
+  therefore lands on a wider grant rather than turning a rejection into an
+  approval, and the reject row stays last. Rejecting the bundle rejects its
+  siblings with it — they were in front of you in the same list.
+- **What a package can never do is the point of the design.** It does not skip
+  dangerous commands — the bundle option is **withheld** on a dangerous call
+  (⑦ hands the dialog a package-less call; the `high_risk` trace station says
+  `package option withheld`) and a dangerous *sibling* is never listed among the
+  members a bundle covers, because it prompts on its own. Without that, one click
+  on an `rm -rf` prompt would grant `shell:rm` for the whole run and silently
+  wave through the next `rm`. Defense in depth: a `package` bit arriving for a
+  high-risk call is downgraded to `ALLOW_ONCE`. It also does not survive a
+  PreToolUse hook veto (④ runs first); it does not override the plan-mode gate or
+  a stored `deny`; and it does not outlive the message. The grant set
+  (`permissions.RunGrants`) is in-memory and scoped to one run — one user message
+  to its final answer, `ToolExecutor.begin_run()` on entry. Staying allowed across
+  sessions is what "don't ask again" and the stored rules are for. The two
+  channels are deliberately separate: a remembered decision versus a decision
+  made *now*, about a list you just read. `/permissions` prints both and labels
+  the run-scoped ones.
+- **Manual mode still refuses to cache, yet does offer the package.** Its
+  per-call force (`⑤`) correctly keeps blocking *stored* rules — that is what
+  "one item at a time" means — but not the batch you just approved in the same
+  dialog. The guard's ⑥ station therefore relaxes through two channels with
+  different skip conditions: `stored` (skipped by ③ high-risk or ⑤ manual force)
+  and `run_package` (skipped by ③ only). `Adjudication.relaxed_by` records which
+  one fired, and the `permission_decision` ledger event carries `family`,
+  `package` (size/label, never the body) and `relaxed_by`. A separate
+  `permission_package_granted` decision records the click itself, so "who
+  approved which batch" and the per-call verdicts can be audited independently.
+- **Four surfaces, one option source.** The menu order and the three
+  non-overlapping answer bits (`allow once` / `remember` (persisted) / `package`
+  (this run)) were duplicated in the inline dialog, the streaming panel, the
+  full-screen TUI modal and the browser dialog. They now come from
+  `ui/_components/permission_prompt.py`. `PermissionAnswer` normalises whatever a
+  prompter returns and `as_tuple()` falls back to the old two-tuple whenever no
+  package was chosen, so existing prompters and tests keep working verbatim.
+  `openx serve` gained a fourth button (`permission_request` carries an optional
+  `package` view; the key is absent when there is no bundle, so old clients see
+  byte-identical dialogs) and `permission_response` accepts `package: true`.
+  Headless NDJSON runs never offer packages: a single `allowed` bit cannot
+  express one, and an option that cannot be pressed is a lie. Subagents keep
+  their own grant set — a package approved for the parent was never shown to you
+  for a child's command.
+- **Fixed along the way**: `python openx/services/tool_executor.py` died with
+  `NameError: PermissionLevel` at line 442 on `HEAD` (the self-test used it
+  without importing it), and `python openx/ui/_components/permission_prompt.py`
+  could not import its own package. Both self-tests pass again.
+
 ## 0.1.43 — The transcript stops getting heavier, and a long question can be read
 
 - **Scrolling no longer costs more the longer you talk.** The cause was not our

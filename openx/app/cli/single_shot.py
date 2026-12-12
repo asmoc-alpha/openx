@@ -121,8 +121,14 @@ class _NdjsonPermissionBridge:
 
     async def ask_permission(
         self, tool_name, reason, details="", args_summary="",
-        can_remember=True, diff=None,
+        can_remember=True, diff=None, package=None,
     ):
+        """NDJSON 双向权限：只下行"要不要跑这一次"。
+
+        ``package``（权限包视图）在此**故意不下发**：headless 的应答只有一个
+        ``allowed`` 位，表达不了"同意相似命令"，摆出一个按不动的选项等于骗人。
+        run 批准集因此永不落地，每条 ASK 逐条询问（只紧不松）。
+        """
         request_id = uuid.uuid4().hex
         _emit(protocol.permission_request(
             request_id, tool_name, reason, args_summary or details,

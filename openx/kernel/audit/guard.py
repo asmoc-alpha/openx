@@ -12,9 +12,13 @@
                   故障非零/超时 -> 无意见 + warning 入决策 payload；
                   放宽企图 -> 丢弃 + ratchet_tightened（只紧不松，§2.1）
     ⑤ force_prompt  manual 模式 ASK 级 -> 抬到 ASK
-    ⑥ 存储裁决    已存 allow -> 可放宽至 ALLOW_SESSION，**不得越过 ③⑤
-                  的抬严**（已存规则永不放宽危险，序保证）
-    ⑦ 用户裁决    弹窗/远程批准（prompter 注入，UI 不进内核）；fail-
+    ⑥ 放宽裁决    已存 allow -> 可放宽至 ALLOW_SESSION；本 run 的**权限包
+                  批准集**命中 -> 同样放宽至 ALLOW_SESSION。两者都**不得
+                  越过 ③ 的抬严**（高危永不放宽，序保证）；manual 的逐项
+                  强制（⑤）挡得住存储规则，但挡不住**当次**包批准——那是
+                  用户刚才在同一个弹窗里按下的授权，不是缓存下来的规则
+    ⑦ 用户裁决    弹窗/远程批准（prompter 注入，UI 不进内核）；应答可带
+                  "记住"（落盘规则）或"批准整包"（本 run 同族免问）；fail-
                   closed：prompter 异常向外传播，调用方落成拒绝
 
 mode 的语义（goal 与 auto 同闸门，区别在**流程**不在权限）：goal 走
@@ -34,12 +38,12 @@ emit 上账本--记账先于动作：gate() 先于工具执行返回裁决，事
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import Any, Awaitable, Callable, Optional
 
 from .hooks import build_pretooluse_payload
-from ...permissions import PermissionLevel
+from ...permissions import PermissionAnswer, PermissionLevel
 
 
 class Verdict(IntEnum):
@@ -54,22 +58,34 @@ class Verdict(IntEnum):
 
 @dataclass
 class GateCall:
-    """一次待裁决的工具调用（参数已解析、形状已校验）。"""
+    """一次待裁决的工具调用（参数已解析、形状已校验）。
+
+    ``family`` / ``package`` 是权限包的**内核中立**载体：内核只把它们记进
+    账本、原样交给 prompter，绝不解释内容（族的判据与文案都在
+    ``permissions`` / executor 层）。
+    """
 
     tool_name: str
     tool: Any
     args: dict
     args_summary: str = ""
+    family: str = ""
+    package: Any = None
 
 
 @dataclass
 class Adjudication:
-    """裁决结果：approved=False 时 ``error`` 是落成工具结果的原文。"""
+    """裁决结果：approved=False 时 ``error`` 是落成工具结果的原文。
+
+    ``relaxed_by``：放宽到 ALLOW_SESSION 的那条通道——``"stored"``（落盘
+    规则）或 ``"run_package"``（本次执行的权限包批准集）。空串 = 未放宽。
+    """
 
     approved: bool
     verdict: Verdict
     reason: str = ""
     hook_warnings: list = field(default_factory=list)
+    relaxed_by: str = ""
 
 
 # prompter 签名：async (call, permission) -> (approved, remember)
@@ -100,6 +116,8 @@ class Guard:
         mode: Callable[[], str] = lambda: "auto",
         auto_approve: Callable[[], bool] = lambda: False,
         ratchet: Optional[Ratchet] = None,
+        granted: Optional[Callable[[str], bool]] = None,
+        grant: Optional[Callable[[GateCall, Any], None]] = None,
     ) -> None:
         self._emit = emit
         self._rules = rules
@@ -108,6 +126,12 @@ class Guard:
         self._mode = mode
         self._auto_approve = auto_approve
         self._ratchet = ratchet
+        # 权限包（run 作用域）：两者都由 executor 注入、晚绑定。
+        # ``granted(family)`` 是 ⑥ 站的放宽判据；``grant(call, answer)`` 把
+        # "用户按下了同意相似命令"这一事实落进批准集并记账。缺省 None →
+        # 内核行为与没有权限包时逐字一致（单测替身无需接线）。
+        self._granted = granted
+        self._grant = grant
         # 已记账的棘轮收紧（``(工具, 被丢弃贡献)``）：同一份降宽贡献只记一次
         # ——决策事件是跨会话事实，不该被每次工具调用刷屏。
         self._ratcheted: set[tuple[str, str]] = set()
@@ -184,6 +208,7 @@ class Guard:
         high_risk = tool.is_high_risk(call.args)
         if high_risk:
             v = min(v, Verdict.ASK)
+        risk_idx = len(trace)  # ⑦ 站可能要把"包选项已收回"补记在这一格
         trace.append({
             "station": "high_risk",
             "verdict": v.name if high_risk else None,
@@ -218,8 +243,9 @@ class Guard:
         # ⑤ force_prompt：manual 模式下 ASK 级 -> 抬到 ASK（绕过白名单/
         # auto_approve，逐项授权）。判定基于工具自声明级别（非 auto_allowed
         # 修正后的值）--与现状 force_prompt 计算逐字对齐。
-        forced = high_risk or (mode == "manual" and perm.level == PermissionLevel.ASK)
-        if mode == "manual" and perm.level == PermissionLevel.ASK:
+        manual_forced = mode == "manual" and perm.level == PermissionLevel.ASK
+        forced = high_risk or manual_forced
+        if manual_forced:
             v = min(v, Verdict.ASK)
         trace.append({
             "station": "force_prompt",
@@ -227,15 +253,29 @@ class Guard:
             "detail": "forced" if forced else "",
         })
 
-        # ⑥ 存储裁决：已存 allow 可放宽至 ALLOW_SESSION--唯一可放宽站；
-        # 不得越过 ③⑤ 的抬严（forced 时跳过）。可越过②挂起的工具级
-        # DENY（现状语义，见②注释）。
+        # ⑥ 放宽裁决（唯一的可放宽站）——两条通道，序即不变量：
+        #  1) 已存 allow 规则：跳过条件 = ③高危 或 ⑤manual 逐项强制；
+        #  2) 本 run 的权限包批准集：跳过条件**只有** ③高危。manual 的
+        #     逐项强制挡得住"缓存的规则"，挡不住"用户刚才在同一个弹窗里
+        #     按下的包批准"——那是当场授权，成员清单也刚摆在眼前。
+        # 两者都可越过②挂起的工具级 DENY（现状语义，见②注释）。
+        relaxed_by = ""
+        run_granted = bool(call.family) and (
+            self._granted is not None and bool(self._granted(call.family))
+        )
         if stored == PermissionLevel.ALLOW and not forced:
             v = Verdict.ALLOW_SESSION
+            relaxed_by = "stored"
+        elif run_granted and not high_risk:
+            v = Verdict.ALLOW_SESSION
+            relaxed_by = "run_package"
         trace.append({
             "station": "stored",
-            "verdict": v.name if stored == PermissionLevel.ALLOW else None,
-            "detail": "stored allow" if stored == PermissionLevel.ALLOW else "",
+            "verdict": v.name if relaxed_by else None,
+            "detail": (
+                "stored allow" if relaxed_by == "stored"
+                else f"run package: {call.family}" if relaxed_by else ""
+            ),
         })
         if v == Verdict.DENY:
             return self._final(
@@ -249,25 +289,48 @@ class Guard:
         # 向外传播，由调用方落成错误结果（绝不执行）。
         if v >= Verdict.ALLOW_ONCE:
             return self._final(call, v, trace, mode, station="user",
-                               approved=True, hook_warnings=hook_warnings)
+                               approved=True, hook_warnings=hook_warnings,
+                               relaxed_by=relaxed_by)
         if self._auto_approve() and not forced:
             return self._final(call, Verdict.ALLOW, trace, mode, station="user",
                                approved=True, hook_warnings=hook_warnings)
         assert self._prompter is not None, "ASK 裁决缺 prompter"
-        approved, remember = await self._prompter(call, perm)
-        if not approved:
+        # 高危调用**不给**权限包选项：一句"同意相似命令"会把这个族放宽到整个
+        # run（含非高危的同族兄弟），等于用一次点击在"逐条问危险命令"上开一
+        # 道侧门。这也正是文档里"高危永不打包"那句话的落点——提示里干脆不
+        # 出现这个选项，而不是出现了再在后面拦。
+        prompt_call = call
+        if high_risk and call.package is not None:
+            prompt_call = replace(call, package=None)
+            trace[risk_idx]["detail"] = "is_high_risk; package option withheld"
+        # 应答形态兼容：既有实现给 ``(approved, remember)``，权限包多给一个
+        # 第三位。PermissionAnswer 负责把两者归一。
+        answer = PermissionAnswer.from_value(await self._prompter(prompt_call, perm))
+        if not answer.approved:
             return self._final(
                 call, Verdict.DENY, trace, mode, station="user",
                 reason="Permission denied by user", hook_warnings=hook_warnings,
             )
         # manual 模式绝不落盘规则（双保险；prompter 侧 can_remember 已挡）
-        if remember and call.args_summary and mode != "manual":
+        if answer.remember and call.args_summary and mode != "manual":
             self._rules().add_allow(f"{name}({call.args_summary})")
             v = Verdict.ALLOW_SESSION
+            relaxed_by = "stored"
+        elif answer.package and call.family and self._grant is not None:
+            # 权限包：把"本 run 内该族已批准"落进批准集（记账在 executor
+            # 侧，先于后续调用；同批其余成员会在⑥站被放宽放行）。
+            # 高危例外：选项已收回（见⑦站上方），万一客户端仍回了一个
+            # package 位，也只当"允许这一次"——绝不为危险调用立一条族规。
+            if not high_risk:
+                self._grant(call, answer)
+                v = Verdict.ALLOW_SESSION
+                relaxed_by = "run_package"
+            else:
+                v = Verdict.ALLOW_ONCE
         else:
             v = Verdict.ALLOW_ONCE
         return self._final(call, v, trace, mode, station="user", approved=True,
-                           hook_warnings=hook_warnings)
+                           hook_warnings=hook_warnings, relaxed_by=relaxed_by)
 
     # ── internals ───────────────────────────────────────────────
 
@@ -309,6 +372,7 @@ class Guard:
         approved: bool = False,
         reason: str = "",
         hook_warnings: Optional[list] = None,
+        relaxed_by: str = "",
     ) -> Adjudication:
         """收口：补最后一站 trace，记账，返回裁决。"""
         trace.append({
@@ -329,6 +393,11 @@ class Guard:
                 "mode": mode,
                 "stations": trace,
                 "hook_warnings": hook_warnings or [],
+                # 权限包取证三件套：族、包规模/标签、放宽通道。旧消费者
+                # 只读自己认识的键，多出这三个不改变任何行为。
+                "family": call.family,
+                "package": _package_meta(call.package),
+                "relaxed_by": relaxed_by,
             },
             origin="kernel",
         )
@@ -337,4 +406,16 @@ class Guard:
             verdict=verdict,
             reason=reason,
             hook_warnings=hook_warnings or [],
+            relaxed_by=relaxed_by,
         )
+
+
+def _package_meta(package: Any) -> Optional[dict]:
+    """包视图 → 账本里的最小事实（规模 + 族标签），不含正文。"""
+    if not isinstance(package, dict):
+        return None
+    return {
+        "family": package.get("family", ""),
+        "label": package.get("label", ""),
+        "size": package.get("size", 1),
+    }

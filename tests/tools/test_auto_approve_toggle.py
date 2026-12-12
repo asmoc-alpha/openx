@@ -17,7 +17,7 @@ import asyncio
 import pytest
 
 from openx.app.cli import commands
-from openx.kernel.audit.guard import Guard
+from openx.kernel.audit.guard import GateCall, Guard
 from openx.permissions import Permission, PermissionLevel, PermissionRules
 from openx.services.tool_executor import ToolExecutor
 from openx.tools.base import Tool, ToolResult
@@ -86,9 +86,9 @@ def harness():
 
 async def _gate(ex, tool, prompts):
     before = len(prompts)
-    v = await ex._guard.gate(type("C", (), {
-        "tool": tool, "tool_name": tool.name, "args": {},
-        "args_summary": ""})())
+    # 用真的 GateCall（而不是鸭子对象）：闸门读 family/package，鸭子会自动
+    # 漂移出"少一个字段"的假失败。
+    v = await ex._guard.gate(GateCall(tool.name, tool, {}, ""))
     return v, len(prompts) > before
 
 

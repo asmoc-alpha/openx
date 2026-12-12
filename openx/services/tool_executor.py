@@ -17,6 +17,15 @@ Two-phase API（串行准备 / 并行执行）
 agent 循环串行 prepare（权限弹窗走 raw-mode stdin，绝不能互相重叠），再用
 ``asyncio.gather`` 并行 execute_prepared——gather 保持参数顺序，结果按原
 tool_call 顺序回喂，OpenAI 消息序列依然合法。
+
+权限包（approval packages）
+===========================
+:meth:`prepare_batch` 是产包的地方：一批 tool_calls 进来，先按相似族
+（``permissions.family_key``）建索引，再逐条 prepare。同族 N 条只弹**一次**
+窗，正文列出全部成员；用户选"同意相似命令"→ 该族进 :class:`RunGrants`
+（本次执行的内存批准集，见 ``begin_run``），同批其余成员与本次 run 后续
+轮次的同族调用都由 ⑥ 站直接放宽放行。选"拒绝"→ 同批同族成员一并落拒绝，
+不再逐条打扰。③ 高危（``is_high_risk``）永远逐条弹窗，权限包不放宽。
 """
 
 from __future__ import annotations
@@ -42,9 +51,17 @@ from ..kernel.audit.hooks import (
     build_posttooluse_payload,
 )
 from ..kernel.audit.guard import Adjudication, GateCall, Guard
-from ..permissions import PermissionRules
+from ..permissions import (
+    MAX_PACKAGE_MEMBERS,
+    PermissionAnswer,
+    PermissionRules,
+    RunGrants,
+    family_key,
+    family_label,
+    package_option_label,
+)
 from ..tools.base import Tool, ToolResult
-from ..ui._tool_preview import format_tool_preview
+from ..ui._tool_preview import META_PREFIX, format_tool_preview
 from ..ui.console import Console
 
 
@@ -85,6 +102,21 @@ class PreparedCall:
     approved: bool = True
 
 
+@dataclass
+class _FamilyMember:
+    """批次索引里的一条同族调用（权限包的候选成员）。
+
+    ``risk`` = 这条调用自己就是高危（``is_high_risk``）。高危永远逐条弹窗
+    （③ 站），所以它**不能**出现在包成员清单里——列出来等于暗示"批这个包
+    就包含它"，而它其实还会单独再问一次。
+    """
+
+    tc_id: str
+    tool_name: str
+    args: dict
+    risk: bool = False
+
+
 class ToolExecutor:
     """Orchestrate a single tool invocation with permission checking."""
 
@@ -113,6 +145,18 @@ class ToolExecutor:
         # 传入对象 → 直接共享（子 agent 复用父 executor 的同一 PermissionRules，
         # "don't ask again" 的决定在父子之间双向传播）。
         self._rules = rules if rules is not None else PermissionRules.load()
+        # 权限包（run 作用域）：本次执行内已批准的族。**不共享**给子 agent
+        # ——父批批准的包从未把子 agent 的命令摆到用户面前，反之亦然（与
+        # rules 的双向共享是两件事：那是同一份用户决定的传播）。新 run 由
+        # ``begin_run()`` 清空，因此寿命 = 一条用户消息到最终回复。
+        self.packages = RunGrants()
+        # 本批待批调用按族索引（``prepare_batch`` 建、批次结束清）；直接
+        # 调 ``prepare()`` 时为 None → 包规模按 1 算（仍可一键批准该族）。
+        self._batch: Optional[dict[str, list[_FamilyMember]]] = None
+        # 本批已裁决 / 已被包拒绝的 tool_call id：避免拒绝一个包之后同族
+        # 成员逐条再弹，也避免后续弹窗重复列出已经处理过的成员。
+        self._decided_tc: set[str] = set()
+        self._denied_tc: set[str] = set()
         # 防御性串行锁：权限弹窗走 raw-mode stdin（dialogs._raw_select），
         # 绝不能有两个弹窗并发。prepare 当前由 agent 循环串行调用，此锁是
         # 双保险。Python 3.10+ 的 asyncio.Lock 不在构造时绑定事件循环，
@@ -131,6 +175,7 @@ class ToolExecutor:
         # auto_approve、测试重挂 _rules）；prompter 留在本层——UI 不进内核。
         # ratchet（K4）：钩子的降宽贡献被丢弃时记 ``ratchet_tightened`` 决策
         # ——收紧是跨会话事实，落全局账本（§2.1/§3.2）。
+        # granted/grant（权限包）：⑥ 站的放宽判据 + ⑦ 站包批准的落地口。
         self._guard = Guard(
             emit=_kernel_emit,
             rules=lambda: self._rules,
@@ -139,6 +184,8 @@ class ToolExecutor:
             mode=lambda: self.mode,
             auto_approve=lambda: self.auto_approve,
             ratchet=_kernel_ratchet,
+            granted=lambda family: self.packages.has(family),
+            grant=self._grant_family,
         )
 
     # ── public API ──────────────────────────────────────────────
@@ -156,6 +203,72 @@ class ToolExecutor:
     @plan_mode.setter
     def plan_mode(self, on: bool) -> None:
         self.mode = "plan" if on else "auto"
+
+    # ── run 作用域（权限包）─────────────────────────────────────
+
+    def begin_run(self) -> None:
+        """一次执行开始：清空权限包的 run 作用域。
+
+        "一次执行"= 一条用户消息到最终回复（可跨多个工具轮）。用户按下的
+        "同意相似命令"只活在这里面——新 run 重新问，绝不因为"上次你说过"
+        就自己加宽（与落盘的 ``PermissionRules`` 是两条独立通道）。
+        """
+        self.packages.clear()
+        self._batch = None
+        self._decided_tc.clear()
+        self._denied_tc.clear()
+
+    async def prepare_batch(
+        self, tool_calls: list[dict], tools: dict
+    ) -> list[PreparedCall]:
+        """一批 tool_calls 的串行准备——权限包在这里成形。
+
+        先按相似族索引整批（于是第一条弹窗就能列出**整包成员**），再逐条
+        ``prepare()``（弹窗必须串行：raw-mode stdin 不能并发）。批次上下文
+        在 ``finally`` 里清掉，异常也不会把半成品索引留给下一批。
+        """
+        self._batch = self._index_batch(tool_calls, tools)
+        self._decided_tc.clear()
+        self._denied_tc.clear()
+        try:
+            prepared: list[PreparedCall] = []
+            for tc in tool_calls or []:
+                fn = tc.get("function") or {}
+                name = fn.get("name", "")
+                prepared.append(await self.prepare(
+                    name, tools.get(name), fn.get("arguments", ""), tc.get("id", ""),
+                ))
+            return prepared
+        finally:
+            self._batch = None
+            self._decided_tc.clear()
+            self._denied_tc.clear()
+
+    @staticmethod
+    def _index_batch(
+        tool_calls: list[dict], tools: Optional[dict] = None
+    ) -> dict[str, list[_FamilyMember]]:
+        """整批预扫 → ``族键 -> 成员列表``（参数解析失败者不入索引）。
+
+        高危标记在这里就算好：包视图要据此把高危成员剔出清单（它们会被
+        单独追问，不属于任何一个包）。工具不在册或探测异常 → 按非高危
+        处理（与 ③ 站同一判据的来源，宁可多问一次，不可少问）。
+        """
+        index: dict[str, list[_FamilyMember]] = {}
+        for tc in tool_calls or []:
+            fn = tc.get("function") or {}
+            name = fn.get("name") or ""
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not name or not isinstance(args, dict):
+                continue
+            index.setdefault(family_key(name, args), []).append(
+                _FamilyMember(tc.get("id", ""), name, args,
+                              _is_risky((tools or {}).get(name), args))
+            )
+        return index
 
     async def prepare(
         self,
@@ -222,13 +335,28 @@ class ToolExecutor:
             # Build a short summary for rule matching
             args_summary = _summarize_args(args, tool_name)
 
+            # 权限包：族键（相似判据）+ 包视图（成员清单/选项措辞）。
+            # 同批同族成员若已被上一个包的"拒绝"覆盖 → 直接落拒绝结果，
+            # 不再逐条弹窗（用户已经就这一族说过"不"）。
+            family = family_key(tool_name, args)
+            if tc_id and tc_id in self._denied_tc:
+                pc.pre_result = ToolResult(
+                    error="Permission denied by user "
+                          "(declined together with its similar-command package)"
+                )
+                pc.approved = False
+                return pc
+            package = self._package_view(family, tool_name, args, tc_id)
+
             # 裁决（K3 执行闸）：七站管线在 kernel/guard.py——plan/
             # choose_mode 硬拒绝、存储规则、PreToolUse hooks（只紧不松）、
             # force_prompt、自声明、用户裁决全部在 gate() 内完成；每次
             # 裁决记 permission_decision 事件上账本（记账先于动作）。
             adj: Adjudication = await self._guard.gate(
-                GateCall(tool_name, tool, args, args_summary)
+                GateCall(tool_name, tool, args, args_summary, family, package)
             )
+            if tc_id:
+                self._decided_tc.add(tc_id)
             self._report_hook_warnings(adj.hook_warnings)
             if not adj.approved:
                 pc.pre_result = ToolResult(error=adj.reason)
@@ -292,6 +420,83 @@ class ToolExecutor:
 
     # ── internals ───────────────────────────────────────────────
 
+    def _package_view(
+        self, family: str, tool_name: str, args: dict, tc_id: str
+    ) -> dict:
+        """当前调用的包视图（交给弹窗的纯数据，JSON 友好、无类依赖）。
+
+        成员 = 本批同族里**还没裁决**、且**不是高危**的调用（已裁决/已被拒
+        的不再重复列出；高危的会单独追问，不属于任何包）。当前这条永远在
+        首位。``option`` 是按钮文案——措辞只在这里生成一次，四处界面照抄，
+        测试也只钉这一份。
+        """
+        members: list[_FamilyMember] = []
+        for member in (self._batch or {}).get(family, []):
+            if member.tc_id in self._decided_tc or member.tc_id in self._denied_tc:
+                continue
+            if member.risk and member.tc_id != tc_id:
+                continue  # 高危成员留给它自己的弹窗，绝不写进包清单
+            members.append(member)
+        if not any(m.tc_id == tc_id for m in members):
+            members.insert(0, _FamilyMember(tc_id, tool_name, args))
+        label = family_label(family)
+        return {
+            "family": family,
+            "label": label,
+            "size": len(members),
+            "current": tc_id,
+            "members": [
+                {"tc_id": m.tc_id, "tool": m.tool_name, "line": _member_line(m)}
+                for m in members
+            ],
+            "option": package_option_label(label, len(members)),
+        }
+
+    def _deny_package(self, package: dict) -> None:
+        """用户拒了整包 → 同批同族成员一并落拒绝，不再逐条打扰。"""
+        for member in package.get("members", []):
+            tc_id = member.get("tc_id") if isinstance(member, dict) else ""
+            if tc_id:
+                self._denied_tc.add(tc_id)
+
+    def _grant_family(self, call: GateCall, answer: Any = None) -> None:
+        """⑦ 站回调：把"本 run 内该族已批准"落进批准集并记账。
+
+        ledger 事件 ``permission_package_granted`` 是**决策**（谁、在哪个
+        模式、批准了哪几族里的哪一批），与 ``permission_decision`` 分开记：
+        一次点击产生一条决策 + 之后每条的裁决，两者都能独立核对。
+        """
+        package = getattr(call, "package", None) or {}
+        family = getattr(call, "family", "") or package.get("family", "")
+        if not family:
+            return
+        label = package.get("label") or family_label(family)
+        members = [
+            m.get("line", "")
+            for m in package.get("members", [])
+            if isinstance(m, dict)
+        ]
+        grant = self.packages.grant(
+            family,
+            label=label,
+            size=int(package.get("size", 1) or 1),
+            members=members,
+            mode=self.mode,
+        )
+        _kernel_emit(
+            "permission_package_granted",
+            {
+                "type": "permission_package_granted",
+                "family": family,
+                "label": label,
+                "size": grant.size,
+                "members": members,
+                "mode": self.mode,
+                "scope": "run",
+            },
+            origin="kernel",
+        )
+
     async def _prompt_user(self, call: GateCall, perm) -> tuple:
         """⑦站 prompter：变更预览 + 锁串行 + 弹窗钩子 + console 询问。
 
@@ -304,6 +509,7 @@ class ToolExecutor:
         # 工具 / 探测失败）→ 回退可读的参数预览（``ui/_tool_preview``：
         # 「$ <command>」/路径 + 少量消歧小字，绝不打印裸 JSON）。
         args = call.args
+        package = getattr(call, "package", None)
         diff = None
         preview = getattr(call.tool, "preview_diff", None)
         if preview is not None:
@@ -311,7 +517,12 @@ class ToolExecutor:
                 diff = preview(args)
             except Exception:
                 diff = None  # 预览绝不允许拖垮弹窗
-        details = "" if diff else format_tool_preview(call.tool_name, args).text()
+        size = int(package.get("size", 0)) if isinstance(package, dict) else 0
+        if size >= 2:
+            # 权限包：正文换成成员清单（当前这条的完整预览 + 同族其余一行一条）
+            details = _package_details_text(package, call)
+        else:
+            details = "" if diff else format_tool_preview(call.tool_name, args).text()
         # raw-mode stdin 上的弹窗绝不能并发：锁串行化。
         async with self._prompt_lock:
             # 流式期（console 注册了活动流式服务）：权限选择委托 Live
@@ -323,16 +534,23 @@ class ToolExecutor:
             if not bridged:
                 self._fire_callback(self.on_prompt_start)
             try:
-                return await self.console.ask_permission(
+                raw = await self.console.ask_permission(
                     call.tool_name, perm.reason, details,
                     args_summary=call.args_summary,
                     # manual 模式逐项授权：隐藏"不再询问"选项
                     can_remember=(self.mode != "manual"),
                     diff=diff,
+                    package=package,
                 )
             finally:
                 if not bridged:
                     self._fire_callback(self.on_prompt_end)
+        answer = PermissionAnswer.from_value(raw)
+        # 拒绝一个包 = 拒绝这一族在本批里的其余成员（它们就在用户眼前的
+        # 清单里）；下一批/下一轮仍会重新争取。
+        if package and not answer.approved:
+            self._deny_package(package)
+        return answer.as_tuple()
 
     @staticmethod
     def _fire_callback(cb: Callable[[], None] | None) -> None:
@@ -368,6 +586,56 @@ class ToolExecutor:
 
 
 # ── helpers ──────────────────────────────────────────────────────
+
+
+def _is_risky(tool: Any, args: dict) -> bool:
+    """这批调用里这一条是不是高危（③ 站的同一判据，探测失败按"不是"）。
+
+    只用来**把高危成员剔出包清单**：高危永远逐条弹窗，写进"同意相似命令"
+    的成员清单会让人以为批了包就连它一起过了。宁可多问一次，不可少问。
+    """
+    probe = getattr(tool, "is_high_risk", None)
+    if probe is None:
+        return False
+    try:
+        return bool(probe(args))
+    except Exception:  # noqa: BLE001 - 探测失败不得影响审批主流程
+        return False
+
+
+def _member_line(member: _FamilyMember) -> str:
+    """包成员 → 一行预览（复用 ``ui/_tool_preview``，不另起格式源）。"""
+    preview = format_tool_preview(member.tool_name, member.args)
+    lines = preview.primary or preview.meta
+    head = lines[0] if lines else member.tool_name
+    # shell 的主体行带 "$ " 前缀；清单里同族并列时去掉更整齐
+    return head[2:] if head.startswith("$ ") else head
+
+
+def _package_details_text(package: dict, call: GateCall) -> str:
+    """权限包正文：当前这条完整预览 + 同族其余成员各一行 + 一行包摘要。
+
+    纯文本，仍走 ``split_preview`` 的两段约定（主体亮 / ``· `` 开头是元
+    信息），因此四处界面不用为包改渲染代码——它们本来就在渲染 ``details``。
+    """
+    current = package.get("current", "")
+    primary = list(format_tool_preview(call.tool_name, call.args).primary)
+    rows = primary or [call.tool_name]
+    others = [
+        m.get("line", "")
+        for m in package.get("members", [])
+        if isinstance(m, dict) and m.get("tc_id") != current
+    ]
+    for line in others[:MAX_PACKAGE_MEMBERS]:
+        rows.append(f"  + {line}")
+    hidden = len(others) - min(len(others), MAX_PACKAGE_MEMBERS)
+    rows.append(
+        f"{META_PREFIX}package {package.get('label', '')} · "
+        f"{package.get('size', 1)} similar calls · one approval runs all of them"
+    )
+    if hidden > 0:
+        rows.append(f"{META_PREFIX}… +{hidden} more")
+    return "\n".join(rows)
 
 
 def _summarize_args(args: dict, tool_name: str) -> str:
@@ -419,7 +687,9 @@ if __name__ == "__main__":
     asyncio.run(_two_phase())
 
     # 弹窗钩子：start/end 成对触发；回调自身抛异常也被吞掉，不影响主流程。
-    from ..permissions import Permission
+    # PermissionLevel 只在本自检里用到（模块体内仅出现在字符串注解中），
+    # 以前漏了这个导入，整份自检在 HEAD 上跑到这里就 NameError。
+    from ..permissions import Permission, PermissionLevel
 
     class _AskingTool(_EchoTool):
         @property
@@ -461,9 +731,10 @@ if __name__ == "__main__":
         def __init__(self):
             self.calls: list[dict] = []
         async def ask_permission(self, tool_name, reason, details="",
-                                 args_summary="", can_remember=True, diff=None):
+                                 args_summary="", can_remember=True, diff=None,
+                                 package=None):
             self.calls.append({"tool": tool_name, "args_summary": args_summary,
-                               "can_remember": can_remember})
+                               "can_remember": can_remember, "package": package})
             return (True, True)  # 故意返回"记住"——manual 必须丢弃
 
     class _HighRiskTool(_AskingTool):
@@ -549,6 +820,65 @@ if __name__ == "__main__":
         Console(config=OpenXConfig()), prompt_lock=_shared
     )._prompt_lock is _shared
     assert ToolExecutor(Console(config=OpenXConfig()))._prompt_lock is not _shared
+
+    # ── 权限包：同族一批只弹一次，一次点击放行整包（run 作用域）─────
+    class _PackageConsole:
+        """记录包视图；第一次就选"同意相似命令"（三元组第三位）。"""
+
+        def __init__(self, answer=(True, False, True)):
+            self.answer = answer
+            self.calls: list[dict] = []
+
+        async def ask_permission(self, tool_name, reason, details="",
+                                 args_summary="", can_remember=True, diff=None,
+                                 package=None):
+            self.calls.append({"details": details, "package": package})
+            return self.answer
+
+    def _batch(*ids):
+        return [
+            {"id": tc_id,
+             "function": {"name": "selftest_echo",
+                          "arguments": f'{{"file_path": "{tc_id}.py"}}'}}
+            for tc_id in ids
+        ]
+
+    pkg_console = _PackageConsole()
+    pkg = ToolExecutor(pkg_console, auto_approve=False, mode="auto")
+    pkg._rules = PermissionRules()
+
+    async def _package_batch():
+        prepared = await pkg.prepare_batch(
+            _batch("p1", "p2", "p3"), {"selftest_echo": _AskingTool()}
+        )
+        assert all(pc.pre_result is None and pc.approved for pc in prepared)
+    asyncio.run(_package_batch())
+    assert len(pkg_console.calls) == 1, "同族一批只弹一次窗"
+    assert pkg_console.calls[0]["package"]["size"] == 3
+    assert "3 similar calls" in pkg_console.calls[0]["details"]
+    assert pkg.packages.has("selftest_echo")  # run 批准集已落地
+    # 同一 run 的后续轮次：同族不再问
+    asyncio.run(pkg.prepare_batch(_batch("p4"), {"selftest_echo": _AskingTool()}))
+    assert len(pkg_console.calls) == 1, "本 run 内同族应免问"
+    # 新 run：忘记所有包批准
+    pkg.begin_run()
+    assert not pkg.packages.has("selftest_echo")
+    asyncio.run(pkg.prepare_batch(_batch("p5"), {"selftest_echo": _AskingTool()}))
+    assert len(pkg_console.calls) == 2, "新 run 必须重新征求同意"
+
+    # 拒绝一个包 = 拒绝同批同族其余成员（不再逐条打扰）
+    deny_console = _PackageConsole(answer=(False, False))
+    deny_ex = ToolExecutor(deny_console, auto_approve=False, mode="auto")
+    deny_ex._rules = PermissionRules()
+
+    async def _deny_batch():
+        prepared = await deny_ex.prepare_batch(
+            _batch("d1", "d2", "d3"), {"selftest_echo": _AskingTool()}
+        )
+        assert all(not pc.approved for pc in prepared)
+        assert "declined together with" in prepared[1].pre_result.error
+    asyncio.run(_deny_batch())
+    assert len(deny_console.calls) == 1, "拒绝整包后同族成员不得再弹"
 
     print("openx/services/tool_executor.py OK ✓")
 

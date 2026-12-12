@@ -78,6 +78,9 @@ from ..ui._deck import (
 # 权限审批正文的「主体 / 元信息」拆分与格式约定（``· `` 前缀）——与
 # ui/_components/dialogs、tui/modals 共用同一份，见 ui/_tool_preview.py。
 from ..ui._tool_preview import META_PREFIX, split_preview
+# 权限选项序（四处界面共用的一份真源，含"同意相似命令"/权限包）＋裁决形态
+from ..permissions import PermissionAnswer
+from ..ui._components.permission_prompt import permission_options
 
 # 进行中动画字形 = Claude Code 星形家族（定义在 ui/_style.py，与标记
 # 家族同处一地；取代原盲文点阵 ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏）。同一家族的静态
@@ -165,6 +168,11 @@ _SCROLL_MARKER = "↑ …"
 # 输入框下方、与舰队/插件面板共享视口，主体一行 + 小字两行是"看得懂"与
 # "别挤掉正文"的折中；更多内容仍有选项行下方的提示与转录可查。
 _PERM_META_ROWS = 2
+
+# 权限包时主体允许上屏的行数（当前这条 + 同族兄弟）。同族多条一次批准是
+# 权限包的全部意义，"批的是哪几条"因此必须看得见——但上限仍然是硬预算：
+# 面板住在输入框下方，多出来的成员折成一行 ``· … +N more``。
+_PERM_PKG_PRIMARY_ROWS = 3
 
 # 状态层（deck，frame 之上）的行数上限：计划面板最多 DECK_PLAN_ROWS 条
 # todos、队列面板最多 DECK_QUEUE_ROWS 条待发提示、舰队最多 DECK_FLEET_ROWS
@@ -970,6 +978,10 @@ class StreamingService:
         （``$ <command>`` / 路径 / pattern，亮字）说清要干什么，**元信息**
         最多两行（``· cwd: …``，dim）供消歧。此前这里是把 ``json.dumps``
         压成一行 100 字的摘要——审批者得先在心里解析 JSON 才看得懂。
+
+        权限包时主体放到 :data:`_PERM_PKG_PRIMARY_ROWS` 行：同族其余成员
+        就在 ``details`` 的主体段里（``+ git diff`` 这样的行），"这一按会
+        放行哪几条"必须看得见，否则"同意相似命令"是个盲签。
         """
         perm = self._permission
         if perm is None:
@@ -977,6 +989,12 @@ class StreamingService:
         rows: list = [self._deck_markup(
             f" [bold yellow]Allow[/] [bold]{escape(perm['tool_name'])}[/]"
             f"[dim]? {escape(perm['reason'])[:60]}[/]")]
+        pkg = perm.get("package")
+        packaged = isinstance(pkg, dict) and bool(pkg.get("size", 1) > 1)
+        primary: list[str] = []
+        meta: list[str] = []
+        if perm["details"]:
+            primary, meta = split_preview(perm["details"])
         diff = perm["diff"]
         if diff:
             try:
@@ -986,15 +1004,24 @@ class StreamingService:
                     f"  ~ {path} · {n_lines} lines", "dim"))
             except Exception:
                 pass
-        elif perm["details"]:
-            primary, meta = split_preview(perm["details"])
-            if primary:
-                rows.append(self._deck_line(f"  {primary[0]}", "bold white"))
-            shown = meta[: _PERM_META_ROWS]
-            rows.extend(self._deck_line(f"  {META_PREFIX}{m}", DIM) for m in shown)
-            hidden = (len(primary) - 1) + (len(meta) - len(shown))
-            if hidden > 0:
-                rows.append(self._deck_line(f"  {META_PREFIX}… +{hidden} more", DIM))
+        elif primary:
+            rows.append(self._deck_line(f"  {primary[0]}", "bold white"))
+        # 包成员（主体段的其余行）：一批改动涉及哪些文件/哪些命令，逐条列
+        extra = primary[1:] if packaged else []
+        if extra:
+            rows.extend(
+                self._deck_line(f"  {line}", DIM)
+                for line in extra[: _PERM_PKG_PRIMARY_ROWS]
+            )
+        shown = meta[: _PERM_META_ROWS]
+        rows.extend(self._deck_line(f"  {META_PREFIX}{m}", DIM) for m in shown)
+        hidden = (
+            (len(primary) - 1)
+            + max(len(extra) - _PERM_PKG_PRIMARY_ROWS, 0)
+            + (len(meta) - len(shown))
+        )
+        if hidden > 0:
+            rows.append(self._deck_line(f"  {META_PREFIX}… +{hidden} more", DIM))
         for i, (label, _value) in enumerate(perm["options"]):
             if i == perm["selected"]:
                 rows.append(self._deck_markup(
@@ -1019,20 +1046,22 @@ class StreamingService:
         args_summary: str = "",
         can_remember: bool = True,
         diff: tuple | None = None,
-    ) -> tuple[bool, bool]:
+        package: dict | None = None,
+    ) -> tuple:
         """流式期权限选择：面板嵌在输入框下方，Live 不暂停、上方内容
         照常展示（用户报告：全屏弹窗占满屏影响体验）。
 
         用户经捕获热键选择：↑/↓ 移选项、Enter 确认（drain 循环的
         perm 分支消费）；Esc 走既有中断路径（取消消费任务 → 本协程
-        的 await 被取消 → finally 清面板）。返回 ``(approved, remember)``。
+        的 await 被取消 → finally 清面板）。返回 ``(approved, remember)``
+        ——选中"同意相似命令"（``package`` 非空时才有该项）时是
+        ``(True, False, True)``，语义见 ``ui/_components/permission_prompt``。
         """
-        options: list[tuple[str, tuple[bool, bool]]] = [
-            ("Yes, allow once", (True, False)),
-        ]
-        if args_summary and can_remember:
-            options.insert(1, ("Yes, and don't ask again for this", (True, True)))
-        options.append(("No, don't run", (False, False)))
+        options = permission_options(
+            package=package,
+            args_summary=args_summary,
+            can_remember=can_remember,
+        )
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
         self._permission = {
@@ -1041,13 +1070,15 @@ class StreamingService:
             "details": details,
             "diff": diff,
             "options": options,
+            "package": package,
             "selected": 0,
             "future": fut,
         }
         try:
-            return await fut
+            value = await fut
         finally:
             self._permission = None
+        return PermissionAnswer.from_value(value).as_tuple()
 
     def _stop_capture(self, *, keep_queue: bool) -> None:
         if self._capture is not None:

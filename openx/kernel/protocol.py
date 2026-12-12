@@ -267,13 +267,19 @@ def permission_request(
     reason: str,
     details: str = "",
     can_remember: bool = True,
+    package: Optional[dict] = None,
 ) -> dict[str, Any]:
     """权限请求下行：上行以同 request_id 的 permission_response 应答。
 
     ``can_remember`` 是 serve 扩展字段（Web 弹窗据此显示"记住"选项）：
     手动模式逐项授权时 False。可选、默认 True——既有 NDJSON 消费者零改动。
+
+    ``package``（权限包，serve 扩展字段，可选）：``family`` / ``label`` /
+    ``size`` / ``members`` / ``option``。端据此多渲染一个"同意相似命令"
+    按钮，按钮文案照抄 ``option``（措辞的唯一真源在 executor）。缺省 None
+    时**不写这个键**——存量消费者的弹窗与以前逐字段一致。
     """
-    return {
+    payload = {
         "type": "permission_request",
         "request_id": request_id,
         "tool": tool,
@@ -281,6 +287,9 @@ def permission_request(
         "details": details,
         "can_remember": can_remember,
     }
+    if package is not None:
+        payload["package"] = package
+    return payload
 
 
 # ── serve 扩展（P4）：会话快照与终局事件（协议 = 账本外化的服务端应用）─
@@ -691,11 +700,16 @@ class PermissionResponse:
 
     ``remember``：serve 扩展字段——"允许并记住"（落盘存储规则）；headless
     的 ``_NdjsonPermissionBridge`` 只读 ``allowed``，增量兼容。
+
+    ``package``：serve 扩展字段——"同意相似命令"（放行本 run 的同族调用，
+    内存态、不落盘，见 ``permissions.RunGrants``）。只有 ``permission_request``
+    带了这个选项时才有意义；缺省 False = 只放行这一次。
     """
 
     request_id: str
     allowed: bool
     remember: bool = False
+    package: bool = False
 
 
 @dataclass
@@ -778,6 +792,7 @@ def parse_uplink(line: str) -> Optional[UplinkMessage]:
             request_id,
             bool(obj.get("allowed", False)),
             bool(obj.get("remember", False)),
+            bool(obj.get("package", False)),
         )
     if kind == "message":
         text = obj.get("text")
@@ -879,6 +894,20 @@ if __name__ == "__main__":
     assert _e["subtype"] == "error" and _e["error"] == "boom"
     _pr = permission_request("r2", "shell", "run", can_remember=False)
     assert _pr["can_remember"] is False and _pr["type"] == "permission_request"
+    # 权限包：缺省不写这个键（存量消费者零改动）；给了就原样下发
+    assert "package" not in _pr
+    _pkg = {"family": "shell:git", "label": "git", "size": 3,
+            "option": 'Yes, allow all 3 similar "git" calls this run'}
+    _prp = permission_request("r3", "shell", "run", package=_pkg)
+    assert _prp["package"] == _pkg
+    # 上行：客户端可回"同意相似命令"；缺字段 → 只放行这一次
+    _rp = parse_uplink('{"type": "permission_response", "request_id": "r4",'
+                       ' "allowed": true, "package": true}')
+    assert isinstance(_rp, PermissionResponse) and _rp.package and not _rp.remember
+    # 缺 package 字段 → False（老客户端 = 只放行这一次）
+    assert parse_uplink(
+        '{"type": "permission_response", "request_id": "r5", "allowed": true}'
+    ).package is False
     # 工具事件的展示/配对增量（serve 任务流）：缺省不引入噪声键
     _tu0 = tool_use("read_file")
     assert _tu0["call_id"] == "" and _tu0["round"] == 0

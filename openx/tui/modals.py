@@ -357,6 +357,10 @@ def permission_body(
     无 diff（shell / MCP / 插件工具）时渲染 ``ui/_tool_preview.preview_text``
     ——与行内弹窗**同一份** Text：主体亮（``$ <command>`` / 路径 / pattern）、
     元信息 dim，不再是过去那坨 dim 的裸 JSON。
+
+    diff 与 details **同时给**时两段都上：权限包的兄弟成员清单在 details 里，
+    一批改动不能因为"这一条有 diff"就把同批其他文件藏起来（非包场景下
+    executor 传的 details 本来就是空串，行为逐字不变）。
     """
     from ..ui._diff import diff_stat, render_diff_lines
 
@@ -375,7 +379,7 @@ def permission_body(
             parts.extend(render_diff_lines(old, new, path, theme=theme, max_lines=10))
         except Exception:
             pass  # 渲染失败不许拖垮审批本身
-    elif details:
+    if details:
         parts.append(Text(""))
         parts.append(preview_text(details))
     if not parts:

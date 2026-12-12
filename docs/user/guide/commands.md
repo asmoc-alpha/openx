@@ -27,7 +27,7 @@ All commands registered in the REPL (see `openx/cli/commands.py`):
 | `/memory` | Show all stored memories |
 | `/remember <fact>` | Save a fact to persistent memory |
 | `/forget <name>` | Delete a memory by name |
-| `/permissions` (alias `/perms`) | Show and manage stored permission rules |
+| `/permissions` (alias `/perms`) | Show and manage stored permission rules, plus the **run-scoped** approval packages granted during the current message (labelled — they expire, they are never written to `settings.json`) |
 | `/hooks` | Show configured hooks |
 | `/ledger` | Show the global decision ledger (cross-session) and verify its hash chain |
 | `/scaffolds [retire\|restore] [name]` | List scaffolds; retire or restore one (records a cross-session decision) |

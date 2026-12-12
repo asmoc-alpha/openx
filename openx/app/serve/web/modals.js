@@ -25,6 +25,8 @@ const Modals = {
         const k = btn.dataset.perm;
         if (k === "allow-once") this.respondPermission(true, false);
         else if (k === "allow-remember") this.respondPermission(true, true);
+        // 权限包：放行本 run 内同族调用（服务端记在内存里，不落盘）
+        else if (k === "allow-package") this.respondPermission(true, false, true);
         else this.respondPermission(false, false);
       };
     });
@@ -37,15 +39,33 @@ const Modals = {
     $("perm-details").textContent = ev.details || ev.args_summary || "";
     const rememberBtn = document.querySelector('#perm-overlay [data-perm="allow-remember"]');
     if (rememberBtn) rememberBtn.hidden = ev.can_remember !== true;
+    // 权限包按钮：服务端给了 package 才出现，文案照抄服务端下发的 option
+    // （措辞的唯一真源在 executor，四个界面说同一句话）。老服务端不带这个
+    // 键 → 按钮只是不出现，其余行为逐字不变。
+    const pkgBtn = document.querySelector('#perm-overlay [data-perm="allow-package"]');
+    const pkg = ev.package;
+    const hasPkg = !!(pkg && pkg.option);
+    if (pkgBtn) {
+      pkgBtn.hidden = !hasPkg;
+      if (hasPkg) pkgBtn.textContent = String(pkg.option);
+    }
     $("perm-overlay").hidden = false;
   },
 
-  respondPermission(allowed, remember) {
+  respondPermission(allowed, remember, pkg) {
     const p = this.permission;
     $("perm-overlay").hidden = true;
     this.permission = null;
     if (!p) return;
-    AppState.send({ type: "permission_response", request_id: p.request_id, allowed, remember });
+    const msg = {
+      type: "permission_response",
+      request_id: p.request_id,
+      allowed,
+      remember,
+    };
+    // 只有真的选了"同意相似命令"才带这个键——存量服务端不认识也不受影响
+    if (pkg) msg.package = true;
+    AppState.send(msg);
   },
 
   // ── ask_user ──────────────────────────────────────

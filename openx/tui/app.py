@@ -60,6 +60,9 @@ from textual.widgets import Static
 
 from ..ui._deck import status_paren
 from ..ui._style import ACCENT, spin_glyph
+from ..permissions import PermissionAnswer
+from ..ui._components.permission_prompt import DENY as PERMISSION_DENY
+from ..ui._components.permission_prompt import permission_options
 from .blocks import StatusLine, ThinkingBlock, UserMessage
 from .deck import DeckSource, DeckView, DetailView, FollowTail
 from .driver import driver_class
@@ -1107,28 +1110,32 @@ class OpenXTui(App[None]):
         args_summary: str = "",
         can_remember: bool = True,
         diff: Optional[tuple[str, str, str]] = None,
-    ) -> tuple[bool, bool]:
+        package: Optional[dict] = None,
+    ) -> tuple:
         """权限审批 → ``(approved, remember)``。取消/关闭 = ``(False, False)``。
 
         "不再询问"只在**有参数摘要可落规则**且调用方允许持久化时出现——
         与行内实现的判据逐字一致（manual 模式传 ``can_remember=False``）。
+        ``package`` 非空 → 多出"同意相似命令"（一次放行本批同族，返回三元组
+        ``(True, False, True)``）；选项序与行内共用
+        ``ui/_components/permission_prompt``。
         """
-        options: list[tuple[str, tuple[bool, bool]]] = [
-            ("Yes, allow once", (True, False)),
-            ("No, don't run", (False, False)),
-        ]
-        if args_summary and can_remember:
-            options.insert(1, ("Yes, and don't ask again for this", (True, True)))
+        options = permission_options(
+            package=package,
+            args_summary=args_summary,
+            can_remember=can_remember,
+        )
         body = permission_body(reason, details, diff, theme=self.syntax_theme)
-        return await self._modal(
+        result = await self._modal(
             ChoiceScreen(
                 f"Allow {tool_name}?",
                 options,
                 body=body,
-                cancel_value=(False, False),
+                cancel_value=PERMISSION_DENY,
             ),
-            (False, False),
+            PERMISSION_DENY,
         )
+        return PermissionAnswer.from_value(result).as_tuple()
 
     async def ask_question(
         self, question: str, options: list[dict], multi_select: bool = False

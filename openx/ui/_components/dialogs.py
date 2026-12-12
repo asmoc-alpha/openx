@@ -30,6 +30,7 @@ from rich.text import Text
 from .._helpers import box_rounded, mask_key
 from .._style import CHROME, DIM, PROMPT_STYLE
 from .._tool_preview import preview_text
+from .permission_prompt import answer_tuple, permission_options
 from .prompt import paste_aware_input
 
 # _raw_select 的取消哨兵：默认不启用（其他弹窗保持旧行为）；
@@ -160,8 +161,15 @@ class DialogsMixin:
         args_summary: str = "",
         can_remember: bool = True,
         diff: tuple[str, str, str] | None = None,
-    ) -> tuple[bool, bool]:
+        package: dict | None = None,
+    ) -> tuple:
         """Ask user for permission. Returns ``(approved, remember)``.
+
+        ``package``（权限包，可缺省）：executor 组装好的包视图
+        （``family / label / size / members / option``）。给了就多出一项
+        "同意相似命令"——一次点击放行本批同族的全部成员，并让本次执行内
+        该族不再询问。返回值在选中该项时是三元组 ``(True, False, True)``，
+        其余情况仍是既有的二元组。
 
         **全屏 TUI**：压一块 :class:`openx.tui.modals.ChoiceScreen` 模态屏，
         上方的转录照常可见（取消 = 拒绝，fail-closed）。
@@ -176,21 +184,22 @@ class DialogsMixin:
         None → 不渲染。
 
         ``can_remember=False``（manual 模式传入）隐藏"不再询问"选项——
-        手动模式语义为逐项授权，绝不产生持久化放行规则。
+        手动模式语义为逐项授权，绝不产生持久化放行规则。权限包选项不受
+        它限制：那是当场授权，不是缓存规则。
         """
         app = _tui_app(self)
         if app is not None:
             return await app.ask_permission(
                 tool_name, reason, details=details,
                 args_summary=args_summary,
-                can_remember=can_remember, diff=diff,
+                can_remember=can_remember, diff=diff, package=package,
             )
         svc = getattr(self, "_streaming_service", None)
         if svc is not None and svc.is_live_active():
             return await svc.ask_permission_bridge(
                 tool_name, reason, details=details,
                 args_summary=args_summary,
-                can_remember=can_remember, diff=diff,
+                can_remember=can_remember, diff=diff, package=package,
             )
         # 传统全屏弹窗：期间整体暂停流式（Live + 捕获），
         # try/finally 保证钩子成对触发。
@@ -227,21 +236,19 @@ class DialogsMixin:
             # Build the menu. "Don't ask again" only makes sense when we have
             # an args summary to persist a rule against, and the caller allows
             # persistent rules (manual mode passes can_remember=False).
-            options: list[tuple[str, tuple[bool, bool]]] = [
-                ("Yes, allow once", (True, False)),
-                ("No, don't run", (False, False)),
-            ]
-            if args_summary and can_remember:
-                # Insert the "always allow" entry above the reject option.
-                options.insert(
-                    1, ("Yes, and don't ask again for this", (True, True))
-                )
+            # 权限包选项（"+ 本 run 同族免问"）由 executor 给文案，列在拒绝之前。
+            options = permission_options(
+                package=package,
+                args_summary=args_summary,
+                can_remember=can_remember,
+            )
 
-            return self._interactive_select(
+            selected = self._interactive_select(
                 options=options,
                 default_index=0,
                 prompt="Choose:",
             )
+            return answer_tuple(selected)
         finally:
             _fire_dialog_hook(self, "on_dialog_end")
 

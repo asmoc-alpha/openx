@@ -87,6 +87,40 @@ def test_permission_response_missing_allowed_defaults_to_deny():
     m = protocol.parse_uplink('{"type": "permission_response", "request_id": "x"}')
     assert isinstance(m, protocol.PermissionResponse)
     assert m.allowed is False and m.remember is False
+    assert m.package is False
+
+
+# ── 权限包（approval packages）：可选的 package 下行 / 上行位 ────
+
+
+def test_permission_request_omits_package_by_default():
+    """无包时不写这个键——存量 NDJSON 消费者看到的弹窗与以前逐字段一致。"""
+    assert "package" not in protocol.permission_request("r1", "shell", "run")
+    view = {
+        "family": "shell:git",
+        "label": "git",
+        "size": 3,
+        "members": [{"tc_id": "c1", "tool": "shell", "line": "git status"}],
+        "option": 'Yes, allow all 3 similar "git" calls this run',
+    }
+    ev = protocol.permission_request("r2", "shell", "run", package=view)
+    assert ev["package"] == view
+
+
+def test_uplink_permission_response_package_flag():
+    """客户端可回"同意相似命令"；缺字段 → False（= 只放行这一次）。"""
+    m = protocol.parse_uplink(
+        '{"type": "permission_response", "request_id": "r1",'
+        ' "allowed": true, "package": true}'
+    )
+    assert isinstance(m, protocol.PermissionResponse)
+    assert m.allowed and m.package and not m.remember
+    # remember 与 package 是两条互不重叠的通道
+    both = protocol.parse_uplink(
+        '{"type": "permission_response", "request_id": "r2",'
+        ' "allowed": true, "remember": true, "package": true}'
+    )
+    assert both.remember and both.package
 
 
 # ── P4.1 交互化上行：ask_user_response / plan_response ──────────

@@ -305,7 +305,9 @@ class ServeSession:
         """一行上行 JSON → 意图分发。畸形/未知只记日志，不断流。"""
         msg = protocol.parse_uplink(data)
         if isinstance(msg, protocol.PermissionResponse):
-            self.bridge.on_response(msg.request_id, msg.allowed, msg.remember)
+            self.bridge.on_response(
+                msg.request_id, msg.allowed, msg.remember, msg.package
+            )
         elif isinstance(msg, protocol.AskUserResponse):
             self.bridge.on_ask_user_response(msg.request_id, msg.answers)
         elif isinstance(msg, protocol.PlanResponse):

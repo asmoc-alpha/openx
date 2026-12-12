@@ -683,9 +683,22 @@ verbatim when there is no app attached.
 **Cancellation is fail-closed**, and it is the screen's value, not the caller's
 guess: `Esc`, app shutdown or a lost screen all resolve to the conservative
 answer (deny / do not execute / unanswered). A dismissed dialog can never become
-an implicit authorization. Permission ordering also matches inline: *allow once /
-don't ask again / reject*, so one extra `↓` lands on the narrower grant rather
-than turning a rejection into a permanent allow.
+an implicit authorization. Permission ordering also matches inline — *allow once /
+don't ask again / allow all similar this run / reject* — so one extra `↓` lands on
+a wider grant rather than turning a rejection into a permanent allow, and the
+reject row stays last.
+
+**Approval packages.** When several calls in one batch share a family (same
+`shell` command word, same directory for the file tools — the judgement lives only
+in `permissions.family_key`), the executor asks **once** and lists every member in
+the body. The fourth option then appears with the wording the executor supplies
+(`package_option_label`), so no surface invents its own phrasing: the inline
+dialog, the streaming panel, the modal and the browser dialog all read the same
+sentence. Choosing it returns a three-tuple `(approved, remember, package)`; the
+older two-tuple contract is preserved verbatim for every surface that does not
+offer packages. `permission_body` renders a diff **and** the details block when
+both are present — a batch of edits must not hide the sibling files just because
+this member happens to carry a diff.
 
 **A dialog never leaks a dangling `await`.** Each modal resolves a `Future` the
 caller awaits; `App._close()` resolves every pending one with its default before

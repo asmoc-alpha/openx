@@ -56,7 +56,7 @@ openx serve --host 0.0.0.0 --port 9000
 | `text_delta` / `thinking_delta` | 流式文本 / 推理增量（`[dim]` 标签已剥） |
 | `tool_use` | 工具开始：name / args_summary（shell 给**完整命令**）/ target / `call_id`（配对键）/ `round`（本回合第几次模型请求产生这批调用）/ `diff`（文本操作的变更预览：`{path, added, removed, rows}`，探测不到则**不出现该键**） |
 | `tool_result` | 工具结果：name / is_error / output（上限 2000 字符）/ `call_id` / `round` / `duration_ms`（**服务端实测**，测不到则**不出现该键**）/ `output_chars`（截断前原始长度）/ `truncated` / `diff`（退路：`{rows}`，无 path/统计；出错时不出现） |
-| `permission_request` | 权限请求：request_id / tool / reason / can_remember |
+| `permission_request` | 权限请求：request_id / tool / reason / can_remember / `package`（**可选**，权限包视图：`{family, label, size, members[{tc_id,tool,line}], option}`。端据此多渲染一个"同意相似命令"按钮，文案照抄 `option`。无包时**不出现该键**，老端行为逐字不变） |
 | `panels` | 插件 UI 面板快照（ui/v1）：`{name, lines}`，行已剥 rich 标签；变化才广播（常驻 ticker ~4Hz，有客户端才跑），attach 快照含当前面板 |
 | `result` | 单轮终局：subtype / duration_ms / num_turns / usage（`input_tokens` / `output_tokens` / `cached_tokens` / `plugin_tokens`，均**会话累计**口径） |
 | `interrupted` | 回合被打断：kind（serve 目前恒为 `client`——Esc / 停止钮；信号路径走 CLI） |
@@ -73,7 +73,7 @@ openx serve --host 0.0.0.0 --port 9000
 |---|---|
 | 消息 | `{"type":"message","text":...}` |
 | 打断 | `{"type":"interrupt"}` |
-| 权限裁决 | `{"type":"permission_response","request_id":...,"allowed":...,"remember":...}` |
+| 权限裁决 | `{"type":"permission_response","request_id":...,"allowed":...,"remember":...,"package":...}`（`package` 可选，缺省 false = 只放行这一次；true = "同意相似命令"，放行**本次执行**内同族调用，服务端内存态、不落盘） |
 | 提问应答 | `{"type":"ask_user_response","request_id":...,"answers":[...]}`（answers 为空 → 服务端落保守默认，不等待超时） |
 | 计划裁决 | `{"type":"plan_response","request_id":...,"approved":bool}` |
 
